@@ -40,6 +40,8 @@ struct ChatResponse {
 #[derive(Deserialize)]
 struct Choice {
     message: Message,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -97,12 +99,24 @@ impl Backend for OpenAiCompatible {
             return Err(BackendError::from_status(status, body));
         }
         let body: ChatResponse = resp.json().await.map_err(BackendError::from_reqwest)?;
-        let text = body
+        let choice = body
             .choices
             .into_iter()
             .next()
-            .and_then(|c| c.message.content)
             .ok_or_else(|| BackendError::Transient("empty choices".into()))?;
+        let text = choice.message.content.unwrap_or_default();
+        if text.trim().is_empty() {
+            // Reasoning models (e.g. gpt-oss) can spend the whole
+            // max_tokens on hidden reasoning and return no answer, with
+            // finish_reason "length". Retrying the same request here gives the
+            // same result, so fall back to the next backend instead of returning
+            // (and caching) an empty completion.
+            return Err(BackendError::Permanent(format!(
+                "{}: empty completion (finish_reason: {}); max_tokens may be too small for a reasoning model",
+                self.meta.name,
+                choice.finish_reason.as_deref().unwrap_or("unknown")
+            )));
+        }
         let (input_tokens, output_tokens) = body
             .usage
             .map(|u| (u.prompt_tokens, u.completion_tokens))

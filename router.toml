@@ -67,13 +67,13 @@ output_usd_per_mtok = 2.0
 expected_latency_ms = 3000
 
 [[backends]]
-name = "groq-llama"
+name = "groq-gpt-oss"
 kind = "groq"
-model = "llama-3.3-70b-versatile"
+model = "openai/gpt-oss-20b"
 tier = "economy"
 api_key_env = "GROQ_API_KEY"
-input_usd_per_mtok = 0.59
-output_usd_per_mtok = 0.79
+input_usd_per_mtok = 0.17
+output_usd_per_mtok = 0.36
 expected_latency_ms = 800
 
 [[backends]]

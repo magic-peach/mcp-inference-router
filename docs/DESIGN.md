@@ -1,0 +1,287 @@
+# Design: mcp-inference-router
+
+Status: implemented (v0.1.0). The [README](../README.md) describes what the
+router does and how to run it. This document records why it is built this
+way, which alternatives were rejected, how it fails, and what is still open.
+
+## 1. Problem
+
+An agent in Claude Code or Cursor often needs a side completion: summarise a
+file, draft a commit message, answer a quick question. Hard-coding one
+provider for this means:
+
+- paying premium prices for work a free local model can do;
+- failing whenever that provider has an outage or rate-limits;
+- not knowing what was spent, or on what.
+
+The router is a single MCP tool, `route_completion`, that picks a backend per
+request from cost, observed latency and observed reliability. It survives
+provider failures and enforces a daily budget.
+
+## 2. Goals and non-goals
+
+**Goals**
+
+1. One tool call in, one completion out. The agent never names a provider.
+2. Never fail a request while some backend could still serve it.
+3. Prefer cheap and fast backends, and stop sending traffic to unreliable ones.
+4. Hard per-request limits (`max_cost`, `max_latency_ms`) and a daily budget.
+5. Routing decisions that can be explained: every response lists the
+   attempts made, and `list_backends` shows each score and its inputs.
+6. State that survives the frequent restarts MCP clients cause.
+
+**Non-goals (for v0.1)**
+
+- Streaming, tool use, system prompts or multi-turn conversations.
+- Being a shared gateway for a team. This is a per-developer process.
+- Semantic or quality-aware routing. The router does not judge answers.
+- Exact budget enforcement under concurrency (see §5.7).
+
+## 3. Constraints that shaped the design
+
+- **MCP stdio servers are short-lived.** Clients start one per window or
+  project, restart it on config changes, and kill it on exit. Anything kept
+  only in memory is lost often.
+- **stdout is the protocol channel.** All logging goes to stderr, and nothing
+  else may write to stdout.
+- **Several copies can run at once** (Claude Code and Cursor open together),
+  pointing at the same config and database.
+- **The hot path is dominated by provider latency** (hundreds of ms to tens of
+  seconds), so router overhead only has to be small next to that. It does not
+  have to be zero.
+
+## 4. Request flow
+
+```
+cache ─hit──────────────────────────────────────────────▶ return (cost 0)
+  │miss
+  ▼
+eligible = enabled ∧ configured ∧ tier allowed ∧ breaker available ∧ within max_cost/max_latency
+  │ (none → NoCandidates, with a reason per backend)
+  ▼
+affordable = eligible ∧ est_cost ≤ budget remaining
+  │ (none → reject, or re-select over downgrade_tiers)
+  ▼
+rank by score, append downgrade tiers as fallbacks under budget pressure
+  ▼
+for each backend: up to max_attempts tries (retry transient, stop on permanent)
+  ▼
+record every attempt → in-memory window + breaker → async SQLite write
+```
+
+## 5. Decisions
+
+### 5.1 MCP tool, not an OpenAI-compatible HTTP proxy
+
+*Alternative:* run a gateway such as LiteLLM and point clients at it.
+
+*Chosen:* an MCP server. Agents call it like any other tool, with intent-level
+arguments (`task_type`, `max_cost`) rather than a model name. Each call
+returns its routing explanation (attempts, failovers, chosen tier), so the
+agent can reason about cost. Nothing has to be deployed. The client starts the
+binary itself.
+
+*Cost:* only MCP clients can use it. The `Router` type has no MCP dependency,
+so an HTTP front end could be added without touching routing.
+
+### 5.2 A weighted linear score
+
+```
+score = w_cost · est_cost_usd + w_latency · p95_ms + w_errors · error_rate
+```
+
+*Alternatives considered:*
+
+- **Lexicographic ordering** (cheapest first, then fastest). Simple, but it
+  cannot express "pay a little more to avoid a backend failing 30% of the
+  time".
+- **Multi-armed bandit** (e.g. Thompson sampling over success and latency).
+  It explores on its own (see §7.1), but is harder to explain and to test
+  deterministically, and it needs a reward function that still mixes cost and
+  latency.
+- **Learned model.** There is no labelled data, and it would add a lot of
+  complexity for no clear gain.
+
+*Chosen:* a linear score. Each weight is also a unit conversion: the defaults
+make $0.001 ≈ 1 s of p95 ≈ 20% errors, so the trade-offs can be read straight
+from the config. Ranking is deterministic, with ties broken by config order,
+which keeps tests exact.
+
+*Consequence:* because error rate is part of the score, a degrading backend
+loses traffic gradually, before its breaker trips.
+
+### 5.3 What the latency signal measures
+
+p50 and p95 are computed over **successful calls only**, and the error rate
+over all calls. An earlier version took percentiles over every call. Against
+real providers, a backend with a missing key or a refused connection fails in
+under a millisecond, which pulled its p95 toward zero and made the broken
+backend look like the fastest one. The mock-based tests had not caught this,
+and the first live run did. Before any successful sample exists, the
+backend's configured `expected_latency_ms` is used as a prior.
+
+Backends with a missing API key are excluded at selection time
+(`configured: false`) rather than tried and counted as errors, so a missing
+key does not pollute the statistics.
+
+### 5.4 Circuit breaker and score together
+
+The score handles slow degradation, and the breaker handles hard outages. A
+backend that times out at 30 s would otherwise cost every request a timeout
+before failover, until enough samples raised its error rate. After
+`failure_threshold` consecutive failures the breaker opens and the backend is
+skipped entirely. After `open_ms` it admits `half_open_max_calls` probes, and
+`success_threshold` successes close it.
+
+Breaker time is **wall-clock unix milliseconds** passed in as an argument,
+not `Instant`. This makes the state machine deterministic in unit tests, and
+lets a breaker restored by a new process know when its cool-down ends.
+
+### 5.5 Transient vs. permanent errors
+
+| Class | Examples | Action |
+|---|---|---|
+| Transient | timeout, connection error, HTTP 429, 5xx | retry the same backend with backoff, then fall back |
+| Permanent | 400, 401/403, 404 (unknown or retired model), missing key, empty completion | fall back immediately, without retrying |
+
+Retrying a 401 only burns latency. An empty completion is permanent because
+reasoning models such as `gpt-oss` can spend the whole `max_tokens` on hidden
+reasoning (`finish_reason: "length"`), and the same request would get the same
+result on a retry. Before this rule, the router returned the empty string as a
+success and cached it. Testing against real Groq caught it. Backoff is exponential with equal jitter
+(half the capped delay fixed, half random), so retries never fire instantly
+but still spread out. An outer `tokio::time::timeout` slightly longer than the
+call's own timeout guards against an adapter that ignores its deadline.
+
+### 5.6 Persistence: in-memory hot path, SQLite write-behind
+
+*Alternatives:*
+
+- **Memory only.** Every restart forgets the p95s and error rates, closes
+  open breakers (sending a burst of requests into a known outage), and
+  resets the daily spend, which would make the budget meaningless.
+- **Read and write SQLite on every request.** Correct across processes, but
+  it puts disk I/O and lock contention on the hot path.
+- **Redis or another server.** Correct and shared, but it adds a dependency
+  that a single developer's tool should not need.
+
+*Chosen:* `DashMap`s for rolling windows and breakers, so scoring does no I/O.
+Every attempt, breaker change and spend update goes to a background writer
+task over a channel. On startup the router reloads the last `metrics_window`
+samples per backend, the totals, the breaker snapshots and today's spend.
+SQLite runs in WAL mode with a busy timeout, so several processes can share
+one file. Raw samples older than 7 days are pruned, while totals and daily
+spend are kept.
+
+*Trade-off:* processes running at the same time see each other's updates only
+after a restart (eventual consistency). For routing heuristics that is
+acceptable.
+
+### 5.7 A soft budget
+
+The budget check uses the *estimated* cost (prompt chars / 4 input tokens,
+plus `max_tokens` output tokens). The spend recorded afterwards uses the
+provider's reported usage. Concurrent requests can each pass the check
+before any of them records its spend, so the cap can be overshot by up to
+the cost of the requests in flight. The benchmark shows this: $0.0498 of a
+$0.05 cap with 25 requests in flight.
+
+Exact enforcement would need an atomic reservation before each call and a
+reconciliation afterwards, plus a shared store if several processes are
+running. That is the right design for a shared gateway and unnecessary
+complexity for this one. Zero-cost backends are always affordable, so
+`on_exceeded = "downgrade"` can keep serving from local models after the cap
+is reached.
+
+### 5.8 Exact-match cache
+
+The key is a SHA-256 of `(task_type, max_tokens, prompt)`, with a TTL and a
+size cap. A semantic cache (embedding similarity) would get more hits, but it
+needs an embedding model on the hot path and can return an answer to a
+different question. Agents often repeat identical calls within a session,
+which an exact-match cache serves safely.
+
+## 6. Failure modes
+
+| Failure | Detection | Behaviour |
+|---|---|---|
+| Provider outage | consecutive failures | retries, then failover; the breaker opens and the backend is skipped until a probe succeeds |
+| Provider degrading (slow or flaky) | p95 and error rate in the rolling window | the score drops gradually, so traffic shifts before the breaker trips |
+| Rate limiting (429) | status code | treated as transient: backoff, retry, fall back |
+| Bad key, unknown model | 401/403/404 | treated as permanent: fall back with no retry; the error is visible in `attempts` |
+| Key not set | at startup | backend excluded (`configured: false`), not counted as an error |
+| Adapter hangs past its timeout | outer timeout | reported as transient "deadline exceeded" |
+| All backends fail | — | MCP error listing every attempt and every exclusion reason |
+| Daily budget spent | estimated cost vs. remaining | reject, or downgrade to cheaper tiers |
+| Process restart | — | windows, totals, breakers and spend reloaded from SQLite; the cache starts empty |
+| Second process on the same machine | port already bound | `/metrics` disabled in that process (warning logged); routing unaffected |
+| SQLite write fails | writer task logs it | request still succeeds; only durability is lost |
+
+## 7. Open issues
+
+### 7.1 No exploration: a recovered backend can stay starved
+
+The rolling window counts samples and does not decay over time. A backend
+whose window is full of errors scores badly, so it is only tried when
+everything ranked above it fails, and its window then rarely gets fresh
+samples. After the outage ends it can stay at the bottom of the ranking
+indefinitely, and across restarts too, because windows are reloaded from
+SQLite. `tests/live_router.rs` shows the mechanism: after a restart, the
+backend with a 100% error rate is no longer tried at all.
+
+Options, roughly in order of cost:
+
+1. **Time decay.** Ignore or down-weight samples older than some age, so a
+   stale error rate fades.
+2. **Exploration probes.** Send a small share of traffic (or one request every
+   N minutes) to the best-scoring backend that has not been tried recently.
+3. **Bandit selection** (§5.2), which builds exploration into the policy.
+
+Option 1 is the likely next step, because it keeps ranking deterministic.
+
+### 7.2 Concurrent identical requests are not coalesced
+
+Two identical prompts that arrive together both miss the cache and both call
+a provider. A single-flight map keyed by the cache key would coalesce them.
+
+### 7.3 Cost estimation is coarse
+
+Chars / 4 is a rough estimate across languages and code. Calling each
+provider's tokenizer would make `max_cost` filtering tighter, at the cost of
+extra dependencies.
+
+### 7.4 Request-caused failures count against the backend
+
+An empty completion caused by a too-small `max_tokens` is recorded as a
+backend error. It raises that backend's error rate and moves its breaker
+toward opening, even though the backend is healthy. The tokens it billed are
+also not added to the spend, because failed attempts are recorded at $0.
+Separating "the request was bad for this backend" from "the backend is
+unhealthy", and charging the reported usage on such failures, would fix both.
+
+### 7.5 OpenAI and Anthropic not yet verified against real keys
+
+Groq is verified with a real key: single calls, failover after a real 404,
+breaker, budget downgrade and restart. The OpenAI-compatible adapter is also
+verified against a real server (Ollama's `/v1`, in CI). The Anthropic adapter
+and OpenAI's own endpoint are verified only against recorded wire formats
+until the `Live providers` workflow runs with those keys.
+
+## 8. Testing strategy
+
+| Layer | What it covers | Runs |
+|---|---|---|
+| Unit (37) | breaker state machine, scoring, percentiles, cache, budget rollover, SQLite round-trip, config validation | every push |
+| `tests/failover.rs` (12) | scripted mock outages: failover, retry vs. no-retry, breaker cycle, budget, cache, restart persistence | every push |
+| `tests/http_backends.rs` (6) | each adapter's wire format, status-code classification and empty completions against `wiremock` | every push |
+| `tests/mcp_stdio.rs` (2) | the real binary over MCP JSON-RPC on stdio | every push |
+| `tests/live_router.rs` (1) | full router over real HTTP: a real 404 handled as permanent and failed over, the OpenAI adapter against a real server, cache hit, state reloaded from SQLite after a restart | CI, against Ollama installed on the runner |
+| `tests/live.rs` (4) | one real call per provider (OpenAI, Anthropic, Groq, Ollama) | Ollama in CI; hosted providers weekly and on demand with repository secrets |
+| `bench/` | 500 mixed requests over four mocks with outages and a budget | full run locally; a 200-request smoke run in CI |
+
+Mocks make the failure paths deterministic. The live tests exist because the
+mocks once agreed with a wrong assumption (§5.3), and only a real server
+showed it.
+
+CI also runs `rustfmt`, `clippy -D warnings`, tests on Linux and macOS, and a
+build on the declared minimum Rust version (1.89).

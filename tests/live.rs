@@ -20,7 +20,10 @@ fn cfg(
     BackendConfig {
         name: format!("live-{kind:?}").to_lowercase(),
         kind,
-        model: std::env::var(model_env).unwrap_or_else(|_| default_model.into()),
+        model: std::env::var(model_env)
+            .ok()
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| default_model.into()),
         tier: "live".into(),
         base_url: None,
         api_key_env: key_env.map(str::to_string),
@@ -92,7 +95,7 @@ async fn live_groq() {
     run(cfg(
         BackendKind::Groq,
         "LIVE_GROQ_MODEL",
-        "llama-3.3-70b-versatile",
+        "openai/gpt-oss-20b",
         Some("GROQ_API_KEY"),
     ))
     .await;
