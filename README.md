@@ -47,7 +47,7 @@ flowchart LR
 |---|---|
 | `backend/` | The `Backend` trait plus adapters: OpenAI-compatible (also used for Groq), Anthropic Messages, Ollama `/api/chat`, and a scriptable mock. Errors are classified as **transient** (timeouts, 429, 5xx: retry) or **permanent** (auth, bad request, missing key: fall back immediately). |
 | `breaker.rs` | Closed → open → half-open state machine. Time is passed in rather than read from a clock, so it is deterministic in tests and can be persisted. |
-| `metrics.rs` | Bounded rolling window per backend (nearest-rank p50/p95, error rate) plus all-time totals. |
+| `metrics.rs` | Bounded rolling window per backend (nearest-rank p50/p95 over successful calls, error rate over all calls) plus all-time totals. |
 | `scoring.rs` | Score function, hard filters, deterministic ranking. |
 | `store.rs` | SQLite schema, startup reload, background writer. |
 | `cache.rs`, `budget.rs` | Prompt cache with TTL; UTC-day spend tracking. |
@@ -247,10 +247,30 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-- **Unit tests (36):** breaker transitions (threshold, cool-down, probe limit, reopen, snapshot round-trip), scoring (weighted sum, filters, weight sensitivity, tie order), percentiles and window bounds, cache TTL/eviction/key, budget rollover and overshoot, SQLite round-trip/pruning/reopen, config validation, Prometheus rendering, mock behaviour.
+- **Unit tests (37):** breaker transitions (threshold, cool-down, probe limit, reopen, snapshot round-trip), scoring (weighted sum, filters, weight sensitivity, tie order), percentiles and window bounds, cache TTL/eviction/key, budget rollover and overshoot, SQLite round-trip/pruning/reopen, config validation, Prometheus rendering, mock behaviour.
 - **`tests/failover.rs` (12):** mock backends with scripted outages prove failover, retry vs. no-retry on transient vs. permanent errors, error-rate steering before the breaker trips, breaker open → half-open → closed, all-down errors, `max_cost` filtering, task_type policy, budget reject/downgrade, downgrade fallback under budget pressure, cache hits, and **breaker and metrics surviving a restart** against the same SQLite file.
 - **`tests/http_backends.rs` (5):** OpenAI/Groq, Anthropic and Ollama wire formats against `wiremock`, plus status-code classification.
 - **`tests/mcp_stdio.rs` (2):** spawns the real binary and speaks MCP JSON-RPC over stdio: tool list, failover through `route_completion`, and tool errors.
+- **`tests/live.rs` (4, ignored by default):** real calls to OpenAI, Anthropic, Groq and a local Ollama server. Each one skips if its key is unset or its server is unreachable.
+
+```bash
+export OPENAI_API_KEY=... ANTHROPIC_API_KEY=... GROQ_API_KEY=...
+cargo test --test live -- --ignored --nocapture
+# LIVE_OPENAI_MODEL / LIVE_ANTHROPIC_MODEL / LIVE_GROQ_MODEL / LIVE_OLLAMA_MODEL override the models
+```
+
+### Live run
+
+Run on 2026-12-04 with the stock `router.toml`. Ollama served `llama3.1:8b` locally, and the hosted keys were unset:
+
+| check | result |
+|---|---|
+| `tests/live.rs`, Ollama `llama3.1:8b` | `"pong"` in 473 ms (17 in / 2 out tokens) |
+| `route_completion` (`chat`) via the MCP binary | answered by `ollama-local` in 5.6 s warm (37.6 s on a cold model load) |
+| same prompt again | served from cache in 0.03 ms, $0 |
+| OpenAI / Anthropic / Groq without keys | skipped at selection (`configured: false` in `list_backends`) rather than retried or counted as errors |
+
+Running against real providers found two bugs that the mock tests had missed, both now fixed. Backends with missing keys were being counted as erroring. Instant failures were also dragging p95 toward 0 ms, which made a broken backend look fast. The hosted providers have not yet been run with real keys, so the OpenAI, Anthropic and Groq adapters are so far verified only against recorded wire formats (`tests/http_backends.rs`).
 
 ## Benchmark
 
@@ -267,28 +287,28 @@ The workload is 30% `code`, 40% `chat`, 20% `summarize` and 10% untyped, with ab
 
 | backend | served | attempts | errors | p50 ms | p95 ms | cost USD |
 |---|---:|---:|---:|---:|---:|---:|
-| premium | 34 | 34 | 0 | 378 | 499 | 0.0426 |
-| standard | 29 | 43 | 14 | 232 | 293 | 0.0044 |
-| economy | 16 | 18 | 2 | 59 | 100 | 0.0018 |
-| local | 355 | 355 | 0 | 611 | 773 | 0.0000 |
+| premium | 35 | 35 | 0 | 442 | 498 | 0.0439 |
+| standard | 28 | 44 | 16 | 233 | 297 | 0.0042 |
+| economy | 15 | 20 | 5 | 71 | 101 | 0.0017 |
+| local | 356 | 356 | 0 | 601 | 773 | 0.0000 |
 
 | metric | value |
 |---|---:|
 | succeeded | 500 / 500 |
 | failed (all backends down) | 0 |
 | rejected by budget | 0 |
-| failovers | 10 |
+| failovers | 11 |
 | cache hits | 66 |
 | downgraded by budget | 67 |
-| route latency p50 / p95 / p99 | 540 / 776 / 801 ms |
-| total cost | $0.0488 |
-| wall time | 13.92 s (36 req/s) |
+| route latency p50 / p95 / p99 | 532 / 774 / 798 ms |
+| total cost | $0.0498 |
+| wall time | 14.75 s (34 req/s) |
 
 How to read it:
 
-- **No request failed**, even though `standard` (the main `code` backend) had a 60-call outage and the other mocks fail randomly. 14 standard errors were absorbed by retries, 10 failovers to `premium`, and the breaker.
+- **No request failed**, even though `standard` (the main `code` backend) had a 60-call outage and the other mocks fail randomly. 16 standard errors were absorbed by retries, 11 failovers to `premium`, and the breaker.
 - **Most traffic went to `local`.** With the default weights, a free 600 ms model beats a $0.0003, 80 ms model once that model shows a ~10% error rate (5 × 0.1 = 0.5 points). Raise `w_latency` or lower `w_errors` if you would rather pay for speed.
-- **The budget behaved as a soft cap.** Spend reached $0.0488 of $0.05; after that, 67 requests (including ones whose `code` policy had no affordable backend left) were moved to `local` instead of being rejected.
+- **The budget behaved as a soft cap.** Spend reached $0.0498 of $0.05; after that, 67 requests (including ones whose `code` policy had no affordable backend left) were moved to `local` instead of being rejected.
 - Latency figures include the mocks' simulated sleeps. The router's own overhead is negligible next to them.
 
 Results vary a little from run to run because the mocks' failures and jitter are random.
@@ -310,9 +330,36 @@ See `router.toml`; every key is commented there. Summary:
 
 The prices in the sample `router.toml` are placeholders. Check each provider's current pricing before relying on the cost figures.
 
+## Dependencies
+
+All Rust crates; no non-Rust runtime dependencies. SQLite is bundled by `libsqlite3-sys`, and TLS uses rustls.
+
+| Crate | Used for |
+|---|---|
+| `rmcp` (server, macros, transport-io) | MCP protocol, tool router, stdio transport |
+| `tokio` | async runtime, timers, process I/O |
+| `reqwest` (rustls, json) | HTTP calls to the providers |
+| `sqlx` (sqlite, runtime-tokio) | persistent metrics, breaker state, spend |
+| `dashmap` | concurrent in-memory stats, breakers and cache |
+| `prometheus`, `axum` | metrics registry and the `/metrics` endpoint |
+| `tracing`, `tracing-subscriber` (env-filter, json) | structured logs |
+| `serde`, `serde_json`, `toml`, `schemars` | config parsing, tool I/O, JSON Schemas for MCP |
+| `async-trait` | the object-safe `Backend` trait |
+| `sha2`, `hex` | prompt-cache keys |
+| `rand` | retry jitter, mock failures |
+| `futures` | bounded concurrency in the bench |
+| `anyhow`, `thiserror` | error handling |
+| dev: `wiremock`, `tempfile` | HTTP adapter tests, temporary databases |
+
+Optional external services: a running [Ollama](https://ollama.com) server for the `ollama` backend, and API keys for the hosted providers.
+
 ## Limitations
 
 - Single-turn text prompts only: no system prompts, tools or streaming.
 - Pre-flight cost uses a chars/4 token estimate; the accounting afterwards uses the provider's reported usage.
 - The budget cap is soft under concurrency (see the design decision above).
 - The cache and rolling windows belong to each process; SQLite syncs them across restarts, not live.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
