@@ -2,6 +2,7 @@
 
 pub mod backend;
 pub mod breaker;
+pub mod cache;
 pub mod config;
 pub mod metrics;
 pub mod scoring;
