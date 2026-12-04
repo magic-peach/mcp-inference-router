@@ -253,7 +253,7 @@ cargo clippy --all-targets -- -D warnings
 
 - **Unit tests (37):** breaker transitions (threshold, cool-down, probe limit, reopen, snapshot round-trip), scoring (weighted sum, filters, weight sensitivity, tie order), percentiles and window bounds, cache TTL/eviction/key, budget rollover and overshoot, SQLite round-trip/pruning/reopen, config validation, Prometheus rendering, mock behaviour.
 - **`tests/failover.rs` (12):** mock backends with scripted outages prove failover, retry vs. no-retry on transient vs. permanent errors, error-rate steering before the breaker trips, breaker open → half-open → closed, all-down errors, `max_cost` filtering, task_type policy, budget reject/downgrade, downgrade fallback under budget pressure, cache hits, and **breaker and metrics surviving a restart** against the same SQLite file.
-- **`tests/http_backends.rs` (5):** OpenAI/Groq, Anthropic and Ollama wire formats against `wiremock`, plus status-code classification.
+- **`tests/http_backends.rs` (6):** OpenAI/Groq, Anthropic and Ollama wire formats against `wiremock`, plus status-code classification and the empty-completion case.
 - **`tests/mcp_stdio.rs` (2):** spawns the real binary and speaks MCP JSON-RPC over stdio: tool list, failover through `route_completion`, and tool errors.
 - **`tests/live_router.rs` (1, ignored by default):** the full router over real HTTP against a local Ollama server. A backend with an unknown model fails with a real 404, which must be treated as permanent (not retried) before the router fails over to the OpenAI adapter pointed at Ollama's OpenAI-compatible `/v1`. The test then checks a cache hit and that the failure is still remembered after a restart from SQLite.
 - **`tests/live.rs` (4, ignored by default):** real calls to OpenAI, Anthropic, Groq and a local Ollama server. Each one skips if its key is unset or its server is unreachable.
@@ -289,9 +289,17 @@ Run on 2026-12-04 with the stock `router.toml`. Ollama served `llama3.1:8b` loca
 | `route_completion` (`chat`) via the MCP binary | answered by `ollama-local` in 5.6 s warm (37.6 s on a cold model load) |
 | same prompt again | served from cache in 0.03 ms, $0 |
 | `tests/live_router.rs`, `llama3.1:8b` | unknown-model backend got HTTP 404, tried once (permanent), then failover to the OpenAI adapter on Ollama `/v1`: `"pong"` in 11 s cold; second call cached; after a restart the failing backend was ranked last and not tried |
-| OpenAI / Anthropic / Groq without keys | skipped at selection (`configured: false` in `list_backends`) rather than retried or counted as errors |
+| `tests/live.rs`, Groq `openai/gpt-oss-20b` | `"pong"` in 0.6 s |
+| MCP binary, stock config, Groq key only | `chat` and `summarize` answered by Groq in 0.6–0.7 s; repeat served from cache; `max_cost` below Groq's estimate routed to local; `code` (premium/standard tiers, no keys) rejected with a reason for every backend |
+| MCP binary, failover config on real Groq | a retired Groq model returned 404, was tried once, then failover to `gpt-oss-20b`; its breaker opened after 2 failures and stayed open, with the cool-down still running, after a restart; at $0.000056 of a $0.0001 cap the next request was downgraded to local |
+| OpenAI / Anthropic without keys | skipped at selection (`configured: false` in `list_backends`) rather than retried or counted as errors |
 
-Running against real providers found two bugs that the mock tests had missed, both now fixed. Backends with missing keys were being counted as erroring. Instant failures were also dragging p95 toward 0 ms, which made a broken backend look fast. The OpenAI adapter's wire format has since been verified against a real OpenAI-compatible server (Ollama's `/v1`, in `tests/live_router.rs`). The hosted providers themselves have not yet been called with real keys, so the Anthropic adapter, and the OpenAI and Groq endpoints, are so far verified only against recorded wire formats (`tests/http_backends.rs`).
+Running against real providers found four problems that the mock tests had missed, all now fixed:
+
+- Backends with missing keys were being counted as erroring.
+- Instant failures dragged p95 toward 0 ms, which made a broken backend look fast.
+- Groq retired `llama-3.3-70b-versatile` from on-demand use, so the stock config's Groq backend now uses `openai/gpt-oss-20b` ($0.17 / $0.36 per Mtok, from Groq's model docs).
+- `gpt-oss` is a reasoning model. With a small `max_tokens` it can spend every token on hidden reasoning and return an empty answer (`finish_reason: "length"`). The router used to return and cache that empty string as a success. Empty completions are now a permanent error, so the router falls back to the next backend. The OpenAI adapter's wire format has since been verified against a real OpenAI-compatible server (Ollama's `/v1`, in `tests/live_router.rs`). Groq has been verified with a real key, as shown above. OpenAI and Anthropic have not yet been called with real keys, so the Anthropic adapter and OpenAI's own endpoint are so far verified only against recorded wire formats (`tests/http_backends.rs`).
 
 ## Benchmark
 

@@ -67,6 +67,39 @@ async fn openai_parses_text_and_usage() {
     assert!((b.cost_usd(7, 3) - 13.0 / 1e6).abs() < 1e-12);
 }
 
+/// Shape Groq returns when gpt-oss spends max_tokens on reasoning.
+#[tokio::test]
+async fn openai_empty_completion_is_permanent() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "", "reasoning": "We need to"},
+                "finish_reason": "length"
+            }],
+            "usage": {"prompt_tokens": 76, "completion_tokens": 16}
+        })))
+        .mount(&server)
+        .await;
+
+    set_env("MIR_TEST_OPENAI_EMPTY_KEY");
+    let b = backend::build(
+        &cfg(
+            BackendKind::Groq,
+            server.uri(),
+            Some("MIR_TEST_OPENAI_EMPTY_KEY"),
+        ),
+        &reqwest::Client::new(),
+    );
+    let err = b.complete(&req()).await.unwrap_err();
+    assert!(
+        !err.is_transient(),
+        "retrying would give the same empty answer"
+    );
+    assert!(err.to_string().contains("finish_reason: length"), "{err}");
+}
+
 #[tokio::test]
 async fn anthropic_parses_text_blocks() {
     let server = MockServer::start().await;

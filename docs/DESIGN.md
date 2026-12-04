@@ -142,9 +142,13 @@ lets a breaker restored by a new process know when its cool-down ends.
 | Class | Examples | Action |
 |---|---|---|
 | Transient | timeout, connection error, HTTP 429, 5xx | retry the same backend with backoff, then fall back |
-| Permanent | 400, 401/403, 404 (unknown model), missing key | fall back immediately, without retrying |
+| Permanent | 400, 401/403, 404 (unknown or retired model), missing key, empty completion | fall back immediately, without retrying |
 
-Retrying a 401 only burns latency. Backoff is exponential with equal jitter
+Retrying a 401 only burns latency. An empty completion is permanent because
+reasoning models such as `gpt-oss` can spend the whole `max_tokens` on hidden
+reasoning (`finish_reason: "length"`), and the same request would get the same
+result on a retry. Before this rule, the router returned the empty string as a
+success and cached it. Testing against real Groq caught it. Backoff is exponential with equal jitter
 (half the capped delay fixed, half random), so retries never fire instantly
 but still spread out. An outer `tokio::time::timeout` slightly longer than the
 call's own timeout guards against an adapter that ignores its deadline.
@@ -246,12 +250,22 @@ Chars / 4 is a rough estimate across languages and code. Calling each
 provider's tokenizer would make `max_cost` filtering tighter, at the cost of
 extra dependencies.
 
-### 7.4 Hosted providers not yet verified against real keys
+### 7.4 Request-caused failures count against the backend
 
-The OpenAI-compatible adapter is verified end to end against a real server
-(Ollama's `/v1`, in CI). The Anthropic adapter, and the OpenAI and Groq
-endpoints themselves, are verified only against recorded wire formats until
-the `Live providers` workflow runs with real keys.
+An empty completion caused by a too-small `max_tokens` is recorded as a
+backend error. It raises that backend's error rate and moves its breaker
+toward opening, even though the backend is healthy. The tokens it billed are
+also not added to the spend, because failed attempts are recorded at $0.
+Separating "the request was bad for this backend" from "the backend is
+unhealthy", and charging the reported usage on such failures, would fix both.
+
+### 7.5 OpenAI and Anthropic not yet verified against real keys
+
+Groq is verified with a real key: single calls, failover after a real 404,
+breaker, budget downgrade and restart. The OpenAI-compatible adapter is also
+verified against a real server (Ollama's `/v1`, in CI). The Anthropic adapter
+and OpenAI's own endpoint are verified only against recorded wire formats
+until the `Live providers` workflow runs with those keys.
 
 ## 8. Testing strategy
 
@@ -259,7 +273,7 @@ the `Live providers` workflow runs with real keys.
 |---|---|---|
 | Unit (37) | breaker state machine, scoring, percentiles, cache, budget rollover, SQLite round-trip, config validation | every push |
 | `tests/failover.rs` (12) | scripted mock outages: failover, retry vs. no-retry, breaker cycle, budget, cache, restart persistence | every push |
-| `tests/http_backends.rs` (5) | each adapter's wire format and status-code classification against `wiremock` | every push |
+| `tests/http_backends.rs` (6) | each adapter's wire format, status-code classification and empty completions against `wiremock` | every push |
 | `tests/mcp_stdio.rs` (2) | the real binary over MCP JSON-RPC on stdio | every push |
 | `tests/live_router.rs` (1) | full router over real HTTP: a real 404 handled as permanent and failed over, the OpenAI adapter against a real server, cache hit, state reloaded from SQLite after a restart | CI, against Ollama installed on the runner |
 | `tests/live.rs` (4) | one real call per provider (OpenAI, Anthropic, Groq, Ollama) | Ollama in CI; hosted providers weekly and on demand with repository secrets |
