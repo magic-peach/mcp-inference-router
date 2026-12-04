@@ -8,3 +8,4 @@ pub mod config;
 pub mod metrics;
 pub mod scoring;
 pub mod store;
+pub mod telemetry;
