@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  lint:
+    name: fmt + clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Unit tests, mock failover, wiremock wire formats, and the real binary
+      # over MCP stdio. Live tests are #[ignore]d and run in their own job.
+      - run: cargo test --all-targets --locked
+
+  msrv:
+    name: MSRV (1.89)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --all-targets --locked
+
+  bench:
+    name: bench smoke run
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: 200 requests against mock backends
+        run: |
+          set -o pipefail
+          bench/run.sh --requests 200 --concurrency 20 | tee bench.md
+          cat bench.md >> "$GITHUB_STEP_SUMMARY"
+
+  ollama:
+    name: live router vs real Ollama
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Small enough to pull and run on a CI runner's CPU.
+      LIVE_OLLAMA_MODEL: qwen2.5:0.5b
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Cache Ollama models
+        uses: actions/cache@v4
+        with:
+          path: ~/.ollama/models
+          key: ollama-${{ env.LIVE_OLLAMA_MODEL }}
+      - name: Install and start Ollama
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          # The installer starts a systemd service as another user; run our
+          # own server so models land in the cached ~/.ollama directory.
+          sudo systemctl stop ollama 2>/dev/null || true
+          nohup ollama serve > ollama.log 2>&1 &
+          for _ in $(seq 1 30); do
+            curl -sf http://localhost:11434/api/tags >/dev/null && break
+            sleep 1
+          done
+          ollama pull "$LIVE_OLLAMA_MODEL"
+      # live.rs: the Ollama adapter (hosted providers skip: no keys here).
+      # live_router.rs: full router over real HTTP, OpenAI adapter against
+      # Ollama's /v1, real 404 failover, cache, and restart from SQLite.
+      - run: cargo test --locked --test live --test live_router -- --ignored --nocapture
+      - name: Ollama log
+        if: failure()
+        run: cat ollama.log

@@ -1,0 +1,44 @@
+name: Live providers
+
+# Real calls to OpenAI, Anthropic and Groq. These cost money, so they run
+# only on demand and once a week, never on pull requests (which also keeps
+# the keys away from fork PRs).
+#
+# Add the keys as repository secrets: OPENAI_API_KEY, ANTHROPIC_API_KEY,
+# GROQ_API_KEY. A provider whose secret is missing is skipped, not failed.
+# Each test sends one short prompt with max_tokens 200.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 6 * * 1" # Mondays 06:17 UTC
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Live provider tests
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          set -o pipefail
+          cargo test --locked --test live -- --ignored --nocapture \
+            live_openai live_anthropic live_groq 2>&1 | tee live.log
+          {
+            echo '### Live provider results'
+            echo '```'
+            grep -E '^(OK|SKIP) ' live.log || echo 'no results'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

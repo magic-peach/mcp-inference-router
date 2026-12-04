@@ -1,10 +1,14 @@
 # mcp-inference-router
 
+[![CI](https://github.com/magic-peach/mcp-inference-router/actions/workflows/ci.yml/badge.svg)](https://github.com/magic-peach/mcp-inference-router/actions/workflows/ci.yml)
+
 An MCP server, written in Rust, that gives an agent one tool for LLM completions and routes each request to the best backend: OpenAI, Anthropic, Groq or a local Ollama model.
 
 For every request it scores the eligible backends on estimated cost, observed p95 latency and recent error rate, then tries them in order. Failing backends are retried with backoff, skipped by a circuit breaker, and replaced by the next-best backend. A daily budget either rejects requests or moves them to cheaper tiers. Routing state is kept in SQLite, so it survives the frequent restarts that MCP clients put stdio servers through.
 
 Built with [`rmcp`](https://crates.io/crates/rmcp) (the official Rust MCP SDK), tokio, sqlx/SQLite, DashMap, reqwest, axum and prometheus.
+
+The design doc, [docs/DESIGN.md](docs/DESIGN.md), covers the alternatives considered, the failure modes and the open issues.
 
 ## Tools
 
@@ -90,7 +94,7 @@ Because the error rate is part of the score, a degrading backend loses traffic g
 
 ## Setup
 
-Requires Rust 1.88+ (edition 2024).
+Requires Rust 1.89+ (edition 2024; checked in CI).
 
 ```bash
 git clone https://github.com/magic-peach/mcp-inference-router
@@ -251,13 +255,29 @@ cargo clippy --all-targets -- -D warnings
 - **`tests/failover.rs` (12):** mock backends with scripted outages prove failover, retry vs. no-retry on transient vs. permanent errors, error-rate steering before the breaker trips, breaker open → half-open → closed, all-down errors, `max_cost` filtering, task_type policy, budget reject/downgrade, downgrade fallback under budget pressure, cache hits, and **breaker and metrics surviving a restart** against the same SQLite file.
 - **`tests/http_backends.rs` (5):** OpenAI/Groq, Anthropic and Ollama wire formats against `wiremock`, plus status-code classification.
 - **`tests/mcp_stdio.rs` (2):** spawns the real binary and speaks MCP JSON-RPC over stdio: tool list, failover through `route_completion`, and tool errors.
+- **`tests/live_router.rs` (1, ignored by default):** the full router over real HTTP against a local Ollama server. A backend with an unknown model fails with a real 404, which must be treated as permanent (not retried) before the router fails over to the OpenAI adapter pointed at Ollama's OpenAI-compatible `/v1`. The test then checks a cache hit and that the failure is still remembered after a restart from SQLite.
 - **`tests/live.rs` (4, ignored by default):** real calls to OpenAI, Anthropic, Groq and a local Ollama server. Each one skips if its key is unset or its server is unreachable.
 
 ```bash
 export OPENAI_API_KEY=... ANTHROPIC_API_KEY=... GROQ_API_KEY=...
 cargo test --test live -- --ignored --nocapture
 # LIVE_OPENAI_MODEL / LIVE_ANTHROPIC_MODEL / LIVE_GROQ_MODEL / LIVE_OLLAMA_MODEL override the models
+
+# with `ollama serve` running and a model pulled:
+LIVE_OLLAMA_MODEL=llama3.2 cargo test --test live_router -- --ignored --nocapture
 ```
+
+### CI
+
+[`ci.yml`](.github/workflows/ci.yml) runs on every push and pull request:
+
+- `rustfmt` and `clippy -D warnings`
+- the full test suite on Linux and macOS
+- a build on the minimum supported Rust version (1.89)
+- a 200-request benchmark smoke run, with its table in the job summary
+- `tests/live.rs` and `tests/live_router.rs` against a real Ollama server installed on the runner, serving `qwen2.5:0.5b`
+
+[`live-providers.yml`](.github/workflows/live-providers.yml) calls OpenAI, Anthropic and Groq once a week and on demand. It reads the keys from the repository secrets `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and `GROQ_API_KEY`, and skips any provider whose secret is not set. It never runs on pull requests.
 
 ### Live run
 
@@ -268,9 +288,10 @@ Run on 2026-12-04 with the stock `router.toml`. Ollama served `llama3.1:8b` loca
 | `tests/live.rs`, Ollama `llama3.1:8b` | `"pong"` in 473 ms (17 in / 2 out tokens) |
 | `route_completion` (`chat`) via the MCP binary | answered by `ollama-local` in 5.6 s warm (37.6 s on a cold model load) |
 | same prompt again | served from cache in 0.03 ms, $0 |
+| `tests/live_router.rs`, `llama3.1:8b` | unknown-model backend got HTTP 404, tried once (permanent), then failover to the OpenAI adapter on Ollama `/v1`: `"pong"` in 11 s cold; second call cached; after a restart the failing backend was ranked last and not tried |
 | OpenAI / Anthropic / Groq without keys | skipped at selection (`configured: false` in `list_backends`) rather than retried or counted as errors |
 
-Running against real providers found two bugs that the mock tests had missed, both now fixed. Backends with missing keys were being counted as erroring. Instant failures were also dragging p95 toward 0 ms, which made a broken backend look fast. The hosted providers have not yet been run with real keys, so the OpenAI, Anthropic and Groq adapters are so far verified only against recorded wire formats (`tests/http_backends.rs`).
+Running against real providers found two bugs that the mock tests had missed, both now fixed. Backends with missing keys were being counted as erroring. Instant failures were also dragging p95 toward 0 ms, which made a broken backend look fast. The OpenAI adapter's wire format has since been verified against a real OpenAI-compatible server (Ollama's `/v1`, in `tests/live_router.rs`). The hosted providers themselves have not yet been called with real keys, so the Anthropic adapter, and the OpenAI and Groq endpoints, are so far verified only against recorded wire formats (`tests/http_backends.rs`).
 
 ## Benchmark
 
