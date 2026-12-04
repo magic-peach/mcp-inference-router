@@ -76,7 +76,15 @@ impl BackendStats {
     }
 
     pub fn summary(&self) -> StatsSummary {
-        let mut lat: Vec<f64> = self.window.iter().map(|s| s.latency_ms).collect();
+        // Latency percentiles cover successful calls only: a backend that
+        // fails instantly (bad key, connection refused) must not look fast.
+        // Failures are accounted for by `error_rate`.
+        let mut lat: Vec<f64> = self
+            .window
+            .iter()
+            .filter(|s| s.ok)
+            .map(|s| s.latency_ms)
+            .collect();
         lat.sort_by(f64::total_cmp);
         let errors = self.window.iter().filter(|s| !s.ok).count();
         StatsSummary {
@@ -133,12 +141,25 @@ mod tests {
         }
         let sum = st.summary();
         assert_eq!(sum.window_samples, 3);
-        // Window holds latencies 2,3,4; call 3 failed.
-        assert_eq!(sum.p50_ms, Some(3.0));
+        // Window holds latencies 2,3,4; call 3 failed, so only 2 and 4
+        // count toward latency.
+        assert_eq!(sum.p50_ms, Some(2.0));
+        assert_eq!(sum.p95_ms, Some(4.0));
         assert!((sum.error_rate - 1.0 / 3.0).abs() < 1e-9);
         assert_eq!(st.totals.requests, 5);
         assert_eq!(st.totals.errors, 2);
         assert_eq!(st.totals.input_tokens, 50);
+    }
+
+    #[test]
+    fn fast_failures_do_not_lower_latency() {
+        let mut st = BackendStats::new(10);
+        st.record(s(500.0, true));
+        for _ in 0..5 {
+            st.record(s(0.01, false));
+        }
+        assert_eq!(st.summary().p95_ms, Some(500.0));
+        assert!((st.summary().error_rate - 5.0 / 6.0).abs() < 1e-9);
     }
 
     #[test]

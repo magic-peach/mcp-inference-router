@@ -78,6 +78,12 @@ pub trait Backend: Send + Sync {
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, BackendError>;
 
+    /// False when required setup (e.g. an API key) is missing. The router
+    /// skips such backends instead of counting their calls as errors.
+    fn is_configured(&self) -> bool {
+        true
+    }
+
     fn cost_usd(&self, input_tokens: u32, output_tokens: u32) -> f64 {
         let (inp, out) = self.pricing();
         (input_tokens as f64 * inp + output_tokens as f64 * out) / 1_000_000.0

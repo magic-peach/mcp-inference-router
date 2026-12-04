@@ -135,6 +135,7 @@ async fn status_codes_map_to_transient_or_permanent() {
         &cfg(BackendKind::Groq, server.uri(), Some("MIR_TEST_GROQ_KEY")),
         &reqwest::Client::new(),
     );
+    assert!(b.is_configured());
     assert!(b.complete(&req()).await.unwrap_err().is_transient());
     assert!(!b.complete(&req()).await.unwrap_err().is_transient());
 }
@@ -149,5 +150,6 @@ async fn missing_api_key_is_permanent() {
         ),
         &reqwest::Client::new(),
     );
+    assert!(!b.is_configured());
     assert!(!b.complete(&req()).await.unwrap_err().is_transient());
 }

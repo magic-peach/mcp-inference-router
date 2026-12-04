@@ -68,6 +68,9 @@ impl Backend for OpenAiCompatible {
     fn pricing(&self) -> (f64, f64) {
         self.meta.pricing
     }
+    fn is_configured(&self) -> bool {
+        self.api_key.is_some()
+    }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, BackendError> {
         let key = self.api_key.as_deref().ok_or_else(|| {

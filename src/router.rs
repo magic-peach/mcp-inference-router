@@ -95,7 +95,9 @@ pub struct BackendStatus {
     pub model: String,
     pub tier: String,
     pub enabled: bool,
-    /// Enabled, breaker not open, and window error rate under 50%.
+    /// False when setup is missing, e.g. the API key env var is unset.
+    pub configured: bool,
+    /// Enabled, configured, breaker not open, and window error rate under 50%.
     pub healthy: bool,
     pub circuit_state: CircuitState,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -373,6 +375,10 @@ impl Router {
                     reasons.push(format!("{name}: disabled"));
                     continue;
                 }
+                if !slot.backend.is_configured() {
+                    reasons.push(format!("{name}: not configured (API key not set)"));
+                    continue;
+                }
                 if let Some(t) = tiers
                     && !t.iter().any(|t| t == slot.backend.tier())
                 {
@@ -629,7 +635,11 @@ impl Router {
                     model: slot.backend.model().to_string(),
                     tier: slot.backend.tier().to_string(),
                     enabled: slot.cfg.enabled,
-                    healthy: slot.cfg.enabled && state != CircuitState::Open && x.error_rate < 0.5,
+                    configured: slot.backend.is_configured(),
+                    healthy: slot.cfg.enabled
+                        && slot.backend.is_configured()
+                        && state != CircuitState::Open
+                        && x.error_rate < 0.5,
                     circuit_state: state,
                     circuit_retry_in_ms: retry_in.filter(|_| state == CircuitState::Open),
                     score: scoring::score(&self.cfg.scoring, &x),
