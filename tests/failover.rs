@@ -282,3 +282,39 @@ async fn breaker_and_metrics_survive_restart() {
     assert_eq!(out.backend, "steady");
     assert_eq!(f.cheap.calls(), 0);
 }
+
+#[tokio::test]
+async fn budget_pressure_keeps_downgrade_tiers_as_fallback() {
+    // Policy allows economy + premium. The cap makes `steady` (premium)
+    // unaffordable, leaving only `cheap`; when `cheap` fails, the router
+    // must still fall back to the local downgrade tier instead of failing.
+    let cfg = format!(
+        "[budget]\ndaily_usd = 0.000001\non_exceeded = \"downgrade\"\ndowngrade_tiers = [\"local\"]\n\n\
+         [policy]\ndefault = [\"economy\", \"premium\"]\n{CONFIG}"
+    );
+    let cfg = RouterConfig::from_toml(&cfg).unwrap();
+    let cheap = Arc::new(MockBackend::new("cheap", "economy", 1, (0.0, 0.0)));
+    let steady = Arc::new(MockBackend::new("steady", "premium", 1, (10.0, 30.0)));
+    let spare = Arc::new(MockBackend::new("spare", "local", 1, (0.0, 0.0)));
+    let backends: Vec<Arc<dyn Backend>> = vec![cheap.clone(), steady.clone(), spare.clone()];
+    let router = Router::with_backends(
+        cfg,
+        backends,
+        Store::open(":memory:").await.unwrap(),
+        Arc::new(Telemetry::new()),
+    )
+    .await
+    .unwrap();
+
+    // Healthy: `cheap` answers and nothing is downgraded.
+    let out = router.route(req("a")).await.unwrap();
+    assert_eq!(out.backend, "cheap");
+    assert!(!out.downgraded);
+
+    cheap.set_behavior(MockBehavior::Down);
+    let out = router.route(req("b")).await.unwrap();
+    assert_eq!(out.backend, "spare");
+    assert!(out.downgraded);
+    assert_eq!(out.failovers, 1);
+    assert_eq!(steady.calls(), 0);
+}

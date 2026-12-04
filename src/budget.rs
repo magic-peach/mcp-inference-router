@@ -34,8 +34,13 @@ impl Budget {
             .map(|cap| (cap - self.spent_today(now_ms)).max(0.0))
     }
 
-    /// Whether spending `cost` more today stays within the cap.
+    /// Whether spending `cost` more today stays within the cap. Free calls
+    /// are always affordable, even if concurrent requests already pushed
+    /// spend slightly past the cap.
     pub fn affordable(&self, cost: f64, now_ms: u64) -> bool {
+        if cost <= 0.0 {
+            return true;
+        }
         match self.cap() {
             None => true,
             Some(cap) => self.spent_today(now_ms) + cost <= cap,
@@ -75,6 +80,13 @@ mod tests {
         assert!(!b.affordable(0.2, DAY_MS - 1));
         assert!(b.affordable(0.2, DAY_MS));
         assert_eq!(b.spent_today(DAY_MS), 0.0);
+    }
+
+    #[test]
+    fn free_calls_stay_affordable_after_overshoot() {
+        let b = Budget::new(1.0, 1.2, 0);
+        assert!(!b.affordable(0.01, 0));
+        assert!(b.affordable(0.0, 0));
     }
 
     #[test]

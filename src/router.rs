@@ -271,7 +271,8 @@ impl Router {
             });
         }
 
-        let (ranked, downgraded) = self.select(&req, max_tokens, now)?;
+        // Candidates at or after `fallback_start` are budget downgrades.
+        let (ranked, fallback_start) = self.select(&req, max_tokens, now)?;
         debug!(candidates = ?ranked.iter().map(|(i, s)| (self.slots[*i].backend.name(), *s)).collect::<Vec<_>>(), "ranked");
 
         let mut attempts = Vec::new();
@@ -283,6 +284,10 @@ impl Router {
             {
                 Some(resp) => {
                     let failovers = pos as u32;
+                    let downgraded = pos >= fallback_start;
+                    if downgraded {
+                        self.telemetry.budget_downgraded();
+                    }
                     if failovers > 0 {
                         self.failovers
                             .fetch_add(u64::from(failovers), Ordering::Relaxed);
@@ -343,12 +348,14 @@ impl Router {
     }
 
     /// Filters by policy tier, breaker, hard limits and budget, then ranks.
+    /// Returns the ranking and the index where budget-downgrade fallbacks
+    /// begin (0 when the whole request is downgraded).
     fn select(
         &self,
         req: &RouteRequest,
         max_tokens: u32,
         now: u64,
-    ) -> Result<(Vec<(usize, f64)>, bool), RouteError> {
+    ) -> Result<(Vec<(usize, f64)>, usize), RouteError> {
         let limits = Limits {
             max_cost_usd: req.max_cost_usd,
             max_latency_ms: req.max_latency_ms.map(|v| v as f64),
@@ -400,39 +407,50 @@ impl Router {
             .copied()
             .filter(|(_, x)| self.budget.affordable(x.est_cost_usd, now))
             .collect();
-        let (pool, downgraded) = if !affordable.is_empty() {
-            (affordable, false)
-        } else {
+        let rank = |pool: &[(usize, ScoreInputs)]| -> Vec<(usize, f64)> {
+            let inputs: Vec<ScoreInputs> = pool.iter().map(|(_, x)| *x).collect();
+            scoring::rank(&self.cfg.scoring, &Limits::default(), &inputs)
+                .into_iter()
+                .map(|(j, s)| (pool[j].0, s))
+                .collect()
+        };
+        let downgrade_pool = |reasons: &mut Vec<String>| -> Vec<(usize, ScoreInputs)> {
+            eligible(Some(&self.cfg.budget.downgrade_tiers), reasons)
+                .into_iter()
+                .filter(|(_, x)| self.budget.affordable(x.est_cost_usd, now))
+                .collect()
+        };
+        let downgrade_mode = self.cfg.budget.on_exceeded == OverBudget::Downgrade;
+
+        if affordable.is_empty() {
             let cap = self.budget.cap().unwrap_or(0.0);
             let spent = self.budget.spent_today(now);
-            match self.cfg.budget.on_exceeded {
-                OverBudget::Reject => {
-                    self.telemetry.budget_rejected();
-                    return Err(RouteError::BudgetExceeded { spent, cap });
-                }
-                OverBudget::Downgrade => {
-                    let tiers = &self.cfg.budget.downgrade_tiers;
-                    let cheaper: Vec<_> = eligible(Some(tiers), &mut reasons)
-                        .into_iter()
-                        .filter(|(_, x)| self.budget.affordable(x.est_cost_usd, now))
-                        .collect();
-                    if cheaper.is_empty() {
-                        self.telemetry.budget_rejected();
-                        return Err(RouteError::BudgetExceeded { spent, cap });
-                    }
-                    info!(spent, cap, "budget cap reached, downgrading");
-                    self.telemetry.budget_downgraded();
-                    (cheaper, true)
-                }
+            let cheaper = if downgrade_mode {
+                downgrade_pool(&mut reasons)
+            } else {
+                vec![]
+            };
+            if cheaper.is_empty() {
+                self.telemetry.budget_rejected();
+                return Err(RouteError::BudgetExceeded { spent, cap });
             }
-        };
+            info!(spent, cap, "budget cap reached, downgrading");
+            return Ok((rank(&cheaper), 0));
+        }
 
-        let inputs: Vec<ScoreInputs> = pool.iter().map(|(_, x)| *x).collect();
-        let ranked = scoring::rank(&self.cfg.scoring, &Limits::default(), &inputs)
-            .into_iter()
-            .map(|(j, s)| (pool[j].0, s))
-            .collect();
-        Ok((ranked, downgraded))
+        let mut ranked = rank(&affordable);
+        let fallback_start = ranked.len();
+        // Under budget pressure the budget filter may have removed the
+        // usual fallbacks. Keep the downgrade tiers behind the affordable
+        // candidates so one failing backend does not fail the request.
+        if downgrade_mode && affordable.len() < candidates.len() {
+            let extra: Vec<_> = downgrade_pool(&mut reasons)
+                .into_iter()
+                .filter(|(i, _)| !ranked.iter().any(|(r, _)| r == i))
+                .collect();
+            ranked.extend(rank(&extra));
+        }
+        Ok((ranked, fallback_start))
     }
 
     fn score_inputs(&self, slot: &Slot, est_in: u32, max_tokens: u32) -> ScoreInputs {
