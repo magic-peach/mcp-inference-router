@@ -2,6 +2,8 @@
 name = "mcp-inference-router"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+description = "MCP server that routes LLM completions across OpenAI, Anthropic, Groq and Ollama"
 
 [dependencies]
 anyhow = "1.0.105"

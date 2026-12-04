@@ -1,0 +1,318 @@
+# mcp-inference-router
+
+An MCP server, written in Rust, that gives an agent one tool for LLM completions and routes each request to the best backend: OpenAI, Anthropic, Groq or a local Ollama model.
+
+For every request it scores the eligible backends on estimated cost, observed p95 latency and recent error rate, then tries them in order. Failing backends are retried with backoff, skipped by a circuit breaker, and replaced by the next-best backend. A daily budget either rejects requests or moves them to cheaper tiers. Routing state is kept in SQLite, so it survives the frequent restarts that MCP clients put stdio servers through.
+
+Built with [`rmcp`](https://crates.io/crates/rmcp) (the official Rust MCP SDK), tokio, sqlx/SQLite, DashMap, reqwest, axum and prometheus.
+
+## Tools
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `route_completion` | `prompt`, `task_type?`, `max_cost?` (USD), `max_latency_ms?`, `max_tokens?` | response text, chosen backend/model/tier, cost, latency, tokens, failovers, every attempt made, and `cached`/`downgraded` flags |
+| `list_backends` | none | per backend: health, circuit state (and time until the next probe), current score and its inputs |
+| `get_metrics` | none | per backend: p50/p95 latency, error rate, tokens and spend; today's spend against the budget; cache hits and failovers |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Clients
+        CC[Claude Code]
+        CU[Cursor]
+    end
+    CC & CU -- "MCP JSON-RPC over stdio" --> S[InferenceRouterServer<br/>rmcp tool router]
+    S --> R[Router]
+
+    subgraph R[Router]
+        direction TB
+        C{Prompt cache<br/>exact match + TTL} -- miss --> P[Policy filter<br/>task_type → tiers]
+        P --> B[Breaker filter<br/>closed / half-open]
+        B --> H[Hard limits<br/>max_cost, max_latency]
+        H --> G[Budget check<br/>reject or downgrade]
+        G --> SC[Score and rank<br/>w_cost·cost + w_latency·p95 + w_errors·err]
+        SC --> X[Try in order<br/>retry with backoff + jitter,<br/>then fall back]
+    end
+
+    X --> OA[OpenAI] & AN[Anthropic] & GQ[Groq] & OL[Ollama]
+
+    R <--> M[(In-memory state<br/>DashMap: stats, breakers)]
+    M -- "async write-behind" --> DB[(SQLite, WAL<br/>samples, totals,<br/>breakers, daily spend)]
+    DB -- "reload on startup" --> M
+    R --> PR[Prometheus /metrics<br/>+ tracing logs on stderr]
+```
+
+| Module | Responsibility |
+|---|---|
+| `backend/` | The `Backend` trait plus adapters: OpenAI-compatible (also used for Groq), Anthropic Messages, Ollama `/api/chat`, and a scriptable mock. Errors are classified as **transient** (timeouts, 429, 5xx: retry) or **permanent** (auth, bad request, missing key: fall back immediately). |
+| `breaker.rs` | Closed → open → half-open state machine. Time is passed in rather than read from a clock, so it is deterministic in tests and can be persisted. |
+| `metrics.rs` | Bounded rolling window per backend (nearest-rank p50/p95, error rate) plus all-time totals. |
+| `scoring.rs` | Score function, hard filters, deterministic ranking. |
+| `store.rs` | SQLite schema, startup reload, background writer. |
+| `cache.rs`, `budget.rs` | Prompt cache with TTL; UTC-day spend tracking. |
+| `router.rs` | Ties it together: selection, retries, failover, accounting. |
+| `server.rs` | The three MCP tools. |
+| `telemetry.rs` | Prometheus registry, `/metrics` endpoint, tracing setup. |
+
+## Design decision: stateless calls, persistent metrics
+
+An MCP tool call carries no session state, and an MCP stdio server is short-lived. Claude Code and Cursor start one server per window or project, restart it whenever the config changes, and kill it on exit. A router that kept its latency history and breaker state only in memory would therefore:
+
+- forget every p95 and error rate on restart, so it would keep routing to a backend that has been timing out all morning;
+- reset an open circuit breaker to closed and send a burst of requests straight into a known outage;
+- reset the daily spend to $0 each restart, making the budget cap meaningless.
+
+The router therefore uses two layers:
+
+1. **Hot path in memory.** Rolling windows and breakers live in `DashMap`s, so scoring a request costs no I/O and concurrent tool calls don't contend on a single lock.
+2. **Durable state in SQLite.** Every attempt (latency, outcome, tokens, cost) is written to SQLite, along with each breaker state change and a running per-day spend. The writes are queued to a background task, so the request path never waits on disk. On startup the router reloads the last `metrics_window` samples per backend, the totals, the breaker snapshots and today's spend.
+
+Some details:
+
+- **Breaker time is wall-clock unix milliseconds**, not `Instant`, so an open breaker restored by a new process still knows when its cool-down ends.
+- **In-flight half-open probes are not persisted.** A restarted process has no calls in flight.
+- **WAL mode and a busy timeout** let several router processes (say, one for Claude Code and one for Cursor) share the same database file. Each process keeps its own in-memory view and re-syncs on restart. That is eventually consistent, which is fine for routing heuristics.
+- **Raw samples are pruned after 7 days.** Totals and daily spend are kept.
+
+The trade-off: two live processes don't see each other's updates until restart, and the budget is a soft cap, since concurrent requests can each pass the check before either records its spend. For a single developer's agents that is the right trade. A shared multi-tenant deployment would want a central store and atomic budget reservations instead.
+
+## Routing in detail
+
+1. **Cache.** The key is a SHA-256 of `(task_type, max_tokens, prompt)`. A hit returns immediately with `cost_usd = 0`.
+2. **Policy.** `[policy]` maps `task_type` to allowed tiers; missing or unknown types use `default`. With no `[policy]` table, every tier is allowed.
+3. **Breaker.** Open breakers are skipped. After `open_ms`, the breaker goes half-open and admits `half_open_max_calls` probes; `success_threshold` successes close it, and any failure reopens it.
+4. **Hard limits.** `max_cost` is compared with the estimated cost (prompt chars / 4 input tokens, plus `max_tokens` output tokens at the backend's prices). `max_latency_ms` is compared with the backend's p95, or its `expected_latency_ms` prior before any samples exist, and also caps each call's timeout.
+5. **Budget.** Candidates whose estimated cost would exceed today's remaining budget are dropped. If none remain, `on_exceeded = "reject"` fails the request, and `"downgrade"` retries selection over `downgrade_tiers`. Under budget pressure, downgrade tiers are also kept as last-resort fallbacks behind the affordable candidates. Zero-cost backends are always affordable.
+6. **Score and try.** `score = w_cost·cost_usd + w_latency·p95_ms + w_errors·error_rate`, and lower wins. The weights double as unit conversions: the defaults (1000, 0.001, 5) make $0.001 ≈ 1 s of p95 ≈ 20% errors. Each backend gets `retry.max_attempts` tries, with exponential backoff and equal jitter (half the capped delay fixed, half random) between transient failures. After that, the router moves to the next backend.
+
+Because the error rate is part of the score, a degrading backend loses traffic gradually, before its breaker trips. The breaker handles hard outages and the score handles slow degradation.
+
+## Setup
+
+Requires Rust 1.88+ (edition 2024).
+
+```bash
+git clone https://github.com/magic-peach/mcp-inference-router
+cd mcp-inference-router
+cargo build --release
+```
+
+Edit `router.toml` (models, prices, tiers, policy, weights) and export the keys for the backends you use:
+
+```bash
+export OPENAI_API_KEY=...
+export ANTHROPIC_API_KEY=...
+export GROQ_API_KEY=...
+# Ollama needs no key; run `ollama serve` and `ollama pull llama3.2`.
+```
+
+A backend whose key is missing still loads but fails permanently when tried, so the router falls back past it. To try everything without keys, use `configs/router.mock.toml`.
+
+Use absolute paths for `--config` and `server.db_path`, because MCP clients start the server from varying working directories.
+
+### Claude Code
+
+```bash
+claude mcp add inference-router --scope user \
+  -e OPENAI_API_KEY="$OPENAI_API_KEY" \
+  -e ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" \
+  -e GROQ_API_KEY="$GROQ_API_KEY" \
+  -- /abs/path/mcp-inference-router/target/release/mcp-inference-router \
+     --config /abs/path/mcp-inference-router/router.toml
+```
+
+Or commit a project-scoped `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "inference-router": {
+      "command": "/abs/path/mcp-inference-router/target/release/mcp-inference-router",
+      "args": ["--config", "/abs/path/mcp-inference-router/router.toml"],
+      "env": {
+        "OPENAI_API_KEY": "${OPENAI_API_KEY}",
+        "ANTHROPIC_API_KEY": "${ANTHROPIC_API_KEY}",
+        "GROQ_API_KEY": "${GROQ_API_KEY}"
+      }
+    }
+  }
+}
+```
+
+Check it with `claude mcp list`, or `/mcp` inside a session.
+
+### Cursor
+
+Add to `~/.cursor/mcp.json` (global) or `.cursor/mcp.json` (per project):
+
+```json
+{
+  "mcpServers": {
+    "inference-router": {
+      "command": "/abs/path/mcp-inference-router/target/release/mcp-inference-router",
+      "args": ["--config", "/abs/path/mcp-inference-router/router.toml"],
+      "env": {
+        "OPENAI_API_KEY": "sk-...",
+        "ANTHROPIC_API_KEY": "sk-ant-...",
+        "GROQ_API_KEY": "gsk_..."
+      }
+    }
+  }
+}
+```
+
+Then enable it under Settings → MCP.
+
+## Example calls
+
+These are real outputs from the mock config (`configs/router.mock.toml`), shortened.
+
+**`route_completion`** with `{"prompt": "Write a Rust function that reverses a string", "task_type": "code"}`. The `code` policy allows `premium` and `standard`; standard scores better (1.31 vs 8.83), so it wins:
+
+```json
+{
+  "response": "[mock-standard] echo: Write a Rust function that reverses a string",
+  "backend": "mock-standard", "model": "mock-standard", "tier": "standard",
+  "cost_usd": 0.00013075, "latency_ms": 226.9,
+  "input_tokens": 11, "output_tokens": 64,
+  "cached": false, "downgraded": false, "failovers": 0,
+  "attempts": [{ "backend": "mock-standard", "attempt": 1, "ok": true, "latency_ms": 226.8 }]
+}
+```
+
+**`route_completion`** with `{"prompt": "Summarize: ...", "task_type": "summarize", "max_latency_ms": 500}`. The 500 ms limit filters out `mock-local` (prior p95 600 ms), which leaves `mock-economy`:
+
+```json
+{ "backend": "mock-economy", "tier": "economy", "cost_usd": 0.0000588, "latency_ms": 69.1, "failovers": 0 }
+```
+
+When a backend fails, `attempts` shows the whole path, for example `cheap#1 ✗, cheap#2 ✗, steady#1 ✓` with `"failovers": 1`. If nothing can serve the request, the tool returns an MCP error naming every candidate and why it was excluded or failed.
+
+**`list_backends`**:
+
+```json
+{ "backends": [
+  { "name": "mock-standard", "tier": "standard", "healthy": true, "circuit_state": "closed",
+    "score": 1.313, "score_inputs": { "est_cost_usd": 0.0010865, "p95_ms": 226.8, "error_rate": 0.0 } },
+  { "name": "mock-economy", "tier": "economy", "healthy": true, "circuit_state": "closed",
+    "score": 0.621, "score_inputs": { "est_cost_usd": 0.00055198, "p95_ms": 69.1, "error_rate": 0.0 } },
+  { "name": "mock-local", "tier": "local", "healthy": true, "circuit_state": "closed",
+    "score": 0.6, "score_inputs": { "est_cost_usd": 0.0, "p95_ms": 600.0, "error_rate": 0.0 } }
+] }
+```
+
+An open breaker shows `"circuit_state": "open"`, `"healthy": false`, and `circuit_retry_in_ms` until the next half-open probe.
+
+The reported `score` is for a reference request (~1000-character prompt, `default_max_tokens` output), so backends can be compared at a glance.
+
+**`get_metrics`**:
+
+```json
+{
+  "backends": [
+    { "name": "mock-standard", "window_samples": 1, "p50_ms": 226.8, "p95_ms": 226.8, "error_rate": 0.0,
+      "totals": { "requests": 1, "errors": 0, "input_tokens": 11, "output_tokens": 64, "spend_usd": 0.00013075 } }
+  ],
+  "spend_today_usd": 0.00018957, "daily_budget_usd": 1.0, "budget_remaining_usd": 0.99981043,
+  "routed_requests": 2, "cache_hits": 0, "failovers": 0, "cache_entries": 2
+}
+```
+
+From an agent, it's enough to ask something like *"use route_completion with task_type summarize to summarise this file, keep it under a cent"* and the agent fills in `max_cost: 0.01`.
+
+## Observability
+
+**Prometheus.** `GET http://127.0.0.1:9464/metrics` (`server.metrics_addr`; set it to `""` to disable). All metrics carry the `mir_` prefix:
+
+| Metric | Type | Labels |
+|---|---|---|
+| `mir_backend_requests_total` | counter | `backend`, `outcome` (ok/error) |
+| `mir_backend_latency_seconds` | histogram | `backend` |
+| `mir_tokens_total` | counter | `backend`, `direction` |
+| `mir_cost_usd_total` | counter | `backend` |
+| `mir_circuit_state` | gauge (0 closed, 1 half-open, 2 open) | `backend` |
+| `mir_cache_hits_total`, `mir_failovers_total` | counter | |
+| `mir_budget_events_total` | counter | `action` (rejected/downgraded) |
+| `mir_spend_today_usd` | gauge | |
+
+If several router processes run at once, only the first binds the port. The others log a warning and carry on without it.
+
+**Logs.** Logs go to stderr, because stdout carries the MCP protocol. Use `RUST_LOG` to set the level (`info` by default; `debug` shows the full ranking per request) and `LOG_FORMAT=json` for JSON lines. Every routing decision, retry, fallback, breaker transition and budget downgrade is logged with structured fields.
+
+## Tests
+
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+- **Unit tests (36):** breaker transitions (threshold, cool-down, probe limit, reopen, snapshot round-trip), scoring (weighted sum, filters, weight sensitivity, tie order), percentiles and window bounds, cache TTL/eviction/key, budget rollover and overshoot, SQLite round-trip/pruning/reopen, config validation, Prometheus rendering, mock behaviour.
+- **`tests/failover.rs` (12):** mock backends with scripted outages prove failover, retry vs. no-retry on transient vs. permanent errors, error-rate steering before the breaker trips, breaker open → half-open → closed, all-down errors, `max_cost` filtering, task_type policy, budget reject/downgrade, downgrade fallback under budget pressure, cache hits, and **breaker and metrics surviving a restart** against the same SQLite file.
+- **`tests/http_backends.rs` (5):** OpenAI/Groq, Anthropic and Ollama wire formats against `wiremock`, plus status-code classification.
+- **`tests/mcp_stdio.rs` (2):** spawns the real binary and speaks MCP JSON-RPC over stdio: tool list, failover through `route_completion`, and tool errors.
+
+## Benchmark
+
+`bench/run.sh` (`cargo run --release --example bench`) sends 500 requests, 25 at a time, at four mock backends:
+
+| mock | price in/out ($/Mtok) | latency | random failures |
+|---|---|---|---|
+| premium | 3 / 15 | 300–500 ms | 2% |
+| standard | 0.25 / 2 | 150–300 ms | 5%, plus a hard outage on calls 30–89 |
+| economy | 0.59 / 0.79 | 40–100 ms | 10% |
+| local | free | 400–800 ms | 0% |
+
+The workload is 30% `code`, 40% `chat`, 20% `summarize` and 10% untyped, with about 15% repeated prompts and a $0.05 daily cap in downgrade mode. One run on an Apple M3 Pro:
+
+| backend | served | attempts | errors | p50 ms | p95 ms | cost USD |
+|---|---:|---:|---:|---:|---:|---:|
+| premium | 34 | 34 | 0 | 378 | 499 | 0.0426 |
+| standard | 29 | 43 | 14 | 232 | 293 | 0.0044 |
+| economy | 16 | 18 | 2 | 59 | 100 | 0.0018 |
+| local | 355 | 355 | 0 | 611 | 773 | 0.0000 |
+
+| metric | value |
+|---|---:|
+| succeeded | 500 / 500 |
+| failed (all backends down) | 0 |
+| rejected by budget | 0 |
+| failovers | 10 |
+| cache hits | 66 |
+| downgraded by budget | 67 |
+| route latency p50 / p95 / p99 | 540 / 776 / 801 ms |
+| total cost | $0.0488 |
+| wall time | 13.92 s (36 req/s) |
+
+How to read it:
+
+- **No request failed**, even though `standard` (the main `code` backend) had a 60-call outage and the other mocks fail randomly. 14 standard errors were absorbed by retries, 10 failovers to `premium`, and the breaker.
+- **Most traffic went to `local`.** With the default weights, a free 600 ms model beats a $0.0003, 80 ms model once that model shows a ~10% error rate (5 × 0.1 = 0.5 points). Raise `w_latency` or lower `w_errors` if you would rather pay for speed.
+- **The budget behaved as a soft cap.** Spend reached $0.0488 of $0.05; after that, 67 requests (including ones whose `code` policy had no affordable backend left) were moved to `local` instead of being rejected.
+- Latency figures include the mocks' simulated sleeps. The router's own overhead is negligible next to them.
+
+Results vary a little from run to run because the mocks' failures and jitter are random.
+
+## Configuration reference
+
+See `router.toml`; every key is commented there. Summary:
+
+| Section | Keys |
+|---|---|
+| `[server]` | `db_path`, `metrics_addr`, `metrics_window`, `default_max_tokens` |
+| `[scoring]` | `w_cost`, `w_latency`, `w_errors` |
+| `[breaker]` | `failure_threshold`, `open_ms`, `half_open_max_calls`, `success_threshold` |
+| `[retry]` | `max_attempts` (per backend), `base_delay_ms`, `max_delay_ms` |
+| `[budget]` | `daily_usd` (0 = off), `on_exceeded` (`reject` / `downgrade`), `downgrade_tiers` |
+| `[cache]` | `enabled`, `ttl_secs`, `max_entries` |
+| `[policy]` | `<task_type> = [tiers...]`, plus `default` |
+| `[[backends]]` | `name`, `kind` (`openai` / `anthropic` / `groq` / `ollama` / `mock`), `model`, `tier`, `base_url?`, `api_key_env`, `input_usd_per_mtok`, `output_usd_per_mtok`, `timeout_ms`, `expected_latency_ms`, `enabled`, `mock?` |
+
+The prices in the sample `router.toml` are placeholders. Check each provider's current pricing before relying on the cost figures.
+
+## Limitations
+
+- Single-turn text prompts only: no system prompts, tools or streaming.
+- Pre-flight cost uses a chars/4 token estimate; the accounting afterwards uses the provider's reported usage.
+- The budget cap is soft under concurrency (see the design decision above).
+- The cache and rolling windows belong to each process; SQLite syncs them across restarts, not live.
