@@ -1,0 +1,54 @@
+# Key-less demo config: four mock backends that mimic the real ones'
+# price/latency profile. Useful for trying the MCP tools without API keys.
+
+[server]
+db_path = "router-mock.db"
+metrics_addr = "127.0.0.1:9464"
+
+[budget]
+daily_usd = 1.0
+on_exceeded = "downgrade"
+downgrade_tiers = ["local"]
+
+[policy]
+code = ["premium", "standard"]
+summarize = ["economy", "local"]
+default = ["standard", "economy", "local"]
+
+[[backends]]
+name = "mock-premium"
+kind = "mock"
+model = "mock-premium"
+tier = "premium"
+input_usd_per_mtok = 3.0
+output_usd_per_mtok = 15.0
+expected_latency_ms = 400
+mock = { latency_ms = 300, jitter_ms = 200, failure_rate = 0.02 }
+
+[[backends]]
+name = "mock-standard"
+kind = "mock"
+model = "mock-standard"
+tier = "standard"
+input_usd_per_mtok = 0.25
+output_usd_per_mtok = 2.0
+expected_latency_ms = 250
+mock = { latency_ms = 150, jitter_ms = 150, failure_rate = 0.05 }
+
+[[backends]]
+name = "mock-economy"
+kind = "mock"
+model = "mock-economy"
+tier = "economy"
+input_usd_per_mtok = 0.59
+output_usd_per_mtok = 0.79
+expected_latency_ms = 80
+mock = { latency_ms = 40, jitter_ms = 60, failure_rate = 0.10 }
+
+[[backends]]
+name = "mock-local"
+kind = "mock"
+model = "mock-local"
+tier = "local"
+expected_latency_ms = 600
+mock = { latency_ms = 400, jitter_ms = 400 }

@@ -1,0 +1,86 @@
+# mcp-inference-router configuration.
+# API keys are read from the environment variables named in api_key_env;
+# never put keys in this file.
+
+[server]
+db_path = "router.db"            # SQLite file for metrics, breaker state and spend
+metrics_addr = "127.0.0.1:9464"  # Prometheus /metrics; "" disables
+metrics_window = 200             # recent samples per backend for p50/p95/error rate
+default_max_tokens = 512
+
+# score = w_cost * est_cost_usd + w_latency * p95_ms + w_errors * error_rate
+# Lower wins. With these weights $0.001 ~ 1s of p95 ~ 20% error rate.
+[scoring]
+w_cost = 1000.0
+w_latency = 0.001
+w_errors = 5.0
+
+[breaker]
+failure_threshold = 5     # consecutive failures before opening
+open_ms = 30000           # cool-down before a half-open probe
+half_open_max_calls = 1   # concurrent probes while half-open
+success_threshold = 2     # probe successes needed to close
+
+[retry]
+max_attempts = 2          # per backend, before falling back
+base_delay_ms = 200
+max_delay_ms = 2000
+
+[budget]
+daily_usd = 5.0           # UTC day; 0 disables
+on_exceeded = "downgrade" # or "reject"
+downgrade_tiers = ["local", "economy"]
+
+[cache]
+enabled = true
+ttl_secs = 600
+max_entries = 1000
+
+# task_type -> allowed tiers. "default" covers missing/unknown task types.
+[policy]
+code = ["premium", "standard"]
+chat = ["standard", "economy", "local"]
+summarize = ["economy", "local"]
+default = ["standard", "economy", "local"]
+
+# Prices are USD per million tokens. Check each provider's current pricing
+# page before relying on the cost numbers.
+
+[[backends]]
+name = "anthropic-sonnet"
+kind = "anthropic"
+model = "claude-sonnet-5-5"
+tier = "premium"
+api_key_env = "ANTHROPIC_API_KEY"
+input_usd_per_mtok = 3.0
+output_usd_per_mtok = 15.0
+expected_latency_ms = 4000
+
+[[backends]]
+name = "openai-mini"
+kind = "openai"
+model = "gpt-5-mini"
+tier = "standard"
+api_key_env = "OPENAI_API_KEY"
+input_usd_per_mtok = 0.25
+output_usd_per_mtok = 2.0
+expected_latency_ms = 3000
+
+[[backends]]
+name = "groq-llama"
+kind = "groq"
+model = "llama-3.3-70b-versatile"
+tier = "economy"
+api_key_env = "GROQ_API_KEY"
+input_usd_per_mtok = 0.59
+output_usd_per_mtok = 0.79
+expected_latency_ms = 800
+
+[[backends]]
+name = "ollama-local"
+kind = "ollama"
+model = "llama3.2"
+tier = "local"
+base_url = "http://localhost:11434"
+expected_latency_ms = 6000
+timeout_ms = 120000
