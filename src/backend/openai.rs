@@ -70,10 +70,9 @@ impl Backend for OpenAiCompatible {
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, BackendError> {
-        let key = self
-            .api_key
-            .as_deref()
-            .ok_or_else(|| BackendError::Permanent(format!("{}: API key not set", self.meta.name)))?;
+        let key = self.api_key.as_deref().ok_or_else(|| {
+            BackendError::Permanent(format!("{}: API key not set", self.meta.name))
+        })?;
 
         let resp = self
             .http

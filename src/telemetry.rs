@@ -36,9 +36,8 @@ impl Telemetry {
         )
         .unwrap();
         let latency = HistogramVec::new(
-            HistogramOpts::new("backend_latency_seconds", "Backend call latency").buckets(vec![
-                0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
-            ]),
+            HistogramOpts::new("backend_latency_seconds", "Backend call latency")
+                .buckets(vec![0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0]),
             &["backend"],
         )
         .unwrap();
@@ -47,14 +46,19 @@ impl Telemetry {
             &["backend", "direction"],
         )
         .unwrap();
-        let cost = CounterVec::new(Opts::new("cost_usd_total", "Spend in USD"), &["backend"]).unwrap();
+        let cost =
+            CounterVec::new(Opts::new("cost_usd_total", "Spend in USD"), &["backend"]).unwrap();
         let breaker = GaugeVec::new(
-            Opts::new("circuit_state", "Breaker state: 0 closed, 1 half-open, 2 open"),
+            Opts::new(
+                "circuit_state",
+                "Breaker state: 0 closed, 1 half-open, 2 open",
+            ),
             &["backend"],
         )
         .unwrap();
         let cache_hits = IntCounter::new("cache_hits_total", "Prompt cache hits").unwrap();
-        let failovers = IntCounter::new("failovers_total", "Backends abandoned mid-request").unwrap();
+        let failovers =
+            IntCounter::new("failovers_total", "Backends abandoned mid-request").unwrap();
         let budget_events = IntCounterVec::new(
             Opts::new("budget_events_total", "Requests affected by the daily cap"),
             &["action"],
@@ -109,7 +113,9 @@ impl Telemetry {
     }
 
     pub fn set_breaker(&self, backend: &str, state: CircuitState) {
-        self.breaker.with_label_values(&[backend]).set(state.as_gauge());
+        self.breaker
+            .with_label_values(&[backend])
+            .set(state.as_gauge());
     }
 
     pub fn cache_hit(&self) {

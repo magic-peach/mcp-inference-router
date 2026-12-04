@@ -6,6 +6,7 @@ pub mod budget;
 pub mod cache;
 pub mod config;
 pub mod metrics;
+pub mod router;
 pub mod scoring;
 pub mod store;
 pub mod telemetry;

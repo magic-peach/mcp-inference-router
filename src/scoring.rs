@@ -85,13 +85,21 @@ mod tests {
 
     #[test]
     fn cheaper_wins_when_latency_and_errors_match() {
-        let r = rank(&w(), &Limits::default(), &[x(0.01, 100.0, 0.0), x(0.001, 100.0, 0.0)]);
+        let r = rank(
+            &w(),
+            &Limits::default(),
+            &[x(0.01, 100.0, 0.0), x(0.001, 100.0, 0.0)],
+        );
         assert_eq!(r[0].0, 1);
     }
 
     #[test]
     fn high_error_rate_outweighs_small_savings() {
-        let r = rank(&w(), &Limits::default(), &[x(0.0, 100.0, 0.5), x(0.001, 100.0, 0.0)]);
+        let r = rank(
+            &w(),
+            &Limits::default(),
+            &[x(0.0, 100.0, 0.5), x(0.001, 100.0, 0.0)],
+        );
         assert_eq!(r[0].0, 1);
     }
 
@@ -105,7 +113,11 @@ mod tests {
             w_latency: 0.01,
             ..w()
         };
-        let by_latency = rank(&latency_heavy, &Limits::default(), &[fast_pricey, slow_cheap]);
+        let by_latency = rank(
+            &latency_heavy,
+            &Limits::default(),
+            &[fast_pricey, slow_cheap],
+        );
         assert_eq!(by_latency[0].0, 0);
     }
 
@@ -115,19 +127,30 @@ mod tests {
             max_cost_usd: Some(0.005),
             max_latency_ms: Some(1_000.0),
         };
-        assert_eq!(limits.check(&x(0.01, 10.0, 0.0)), Err(Rejection::TooExpensive));
+        assert_eq!(
+            limits.check(&x(0.01, 10.0, 0.0)),
+            Err(Rejection::TooExpensive)
+        );
         assert_eq!(limits.check(&x(0.0, 2_000.0, 0.0)), Err(Rejection::TooSlow));
         let r = rank(
             &w(),
             &limits,
-            &[x(0.01, 10.0, 0.0), x(0.0, 2_000.0, 0.0), x(0.001, 500.0, 0.0)],
+            &[
+                x(0.01, 10.0, 0.0),
+                x(0.0, 2_000.0, 0.0),
+                x(0.001, 500.0, 0.0),
+            ],
         );
         assert_eq!(r.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![2]);
     }
 
     #[test]
     fn ties_keep_config_order() {
-        let r = rank(&w(), &Limits::default(), &[x(0.0, 1.0, 0.0), x(0.0, 1.0, 0.0)]);
+        let r = rank(
+            &w(),
+            &Limits::default(),
+            &[x(0.0, 1.0, 0.0), x(0.0, 1.0, 0.0)],
+        );
         assert_eq!(r[0].0, 0);
     }
 }

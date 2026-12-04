@@ -30,7 +30,8 @@ impl Budget {
     }
 
     pub fn remaining(&self, now_ms: u64) -> Option<f64> {
-        self.cap().map(|cap| (cap - self.spent_today(now_ms)).max(0.0))
+        self.cap()
+            .map(|cap| (cap - self.spent_today(now_ms)).max(0.0))
     }
 
     /// Whether spending `cost` more today stays within the cap.

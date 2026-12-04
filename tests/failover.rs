@@ -1,0 +1,284 @@
+//! End-to-end routing tests over mock backends.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use mcp_inference_router::backend::Backend;
+use mcp_inference_router::backend::mock::{MockBackend, MockBehavior};
+use mcp_inference_router::breaker::CircuitState;
+use mcp_inference_router::config::RouterConfig;
+use mcp_inference_router::router::{RouteError, RouteRequest, Router};
+use mcp_inference_router::store::Store;
+use mcp_inference_router::telemetry::Telemetry;
+
+/// Two backends: `cheap` (scores best) and `steady` (pricier).
+const CONFIG: &str = r#"
+[breaker]
+failure_threshold = 3
+open_ms = 200
+half_open_max_calls = 1
+success_threshold = 1
+
+[retry]
+max_attempts = 2
+base_delay_ms = 1
+max_delay_ms = 5
+
+[cache]
+enabled = false
+ttl_secs = 60
+max_entries = 100
+
+[[backends]]
+name = "cheap"
+kind = "mock"
+model = "mock-cheap"
+tier = "economy"
+expected_latency_ms = 10
+mock = { latency_ms = 1 }
+
+[[backends]]
+name = "steady"
+kind = "mock"
+model = "mock-steady"
+tier = "premium"
+expected_latency_ms = 10
+input_usd_per_mtok = 10.0
+output_usd_per_mtok = 30.0
+mock = { latency_ms = 1 }
+"#;
+
+struct Fixture {
+    router: Router,
+    cheap: Arc<MockBackend>,
+    steady: Arc<MockBackend>,
+}
+
+async fn fixture_with(config: &str, store: Store) -> Fixture {
+    let cfg = RouterConfig::from_toml(config).unwrap();
+    let cheap = Arc::new(MockBackend::new("cheap", "economy", 1, (0.0, 0.0)));
+    let steady = Arc::new(MockBackend::new("steady", "premium", 1, (10.0, 30.0)));
+    let backends: Vec<Arc<dyn Backend>> = vec![cheap.clone(), steady.clone()];
+    let router = Router::with_backends(cfg, backends, store, Arc::new(Telemetry::new()))
+        .await
+        .unwrap();
+    Fixture {
+        router,
+        cheap,
+        steady,
+    }
+}
+
+async fn fixture() -> Fixture {
+    fixture_with(CONFIG, Store::open(":memory:").await.unwrap()).await
+}
+
+fn req(prompt: &str) -> RouteRequest {
+    RouteRequest {
+        prompt: prompt.into(),
+        max_tokens: Some(32),
+        ..Default::default()
+    }
+}
+
+/// Only `cheap` costs nothing, so this pins the request to it.
+fn free_only(prompt: &str) -> RouteRequest {
+    RouteRequest {
+        max_cost_usd: Some(0.0),
+        ..req(prompt)
+    }
+}
+
+#[tokio::test]
+async fn error_rate_steers_traffic_away_before_the_breaker_trips() {
+    let f = fixture().await;
+    f.cheap.set_behavior(MockBehavior::Down);
+    f.router.route(req("a")).await.unwrap();
+    // `cheap` has 2 failures (breaker still closed) but a 100% error rate,
+    // so `steady` now ranks first and `cheap` is not called at all.
+    let out = f.router.route(req("b")).await.unwrap();
+    assert_eq!(out.backend, "steady");
+    assert_eq!(out.failovers, 0);
+    assert_eq!(f.cheap.calls(), 2);
+    assert_eq!(breaker_state(&f.router, "cheap"), CircuitState::Closed);
+}
+
+fn breaker_state(r: &Router, name: &str) -> CircuitState {
+    r.list_backends()
+        .into_iter()
+        .find(|b| b.name == name)
+        .unwrap()
+        .circuit_state
+}
+
+#[tokio::test]
+async fn prefers_the_best_scoring_backend() {
+    let f = fixture().await;
+    let out = f.router.route(req("hello")).await.unwrap();
+    assert_eq!(out.backend, "cheap");
+    assert_eq!(out.failovers, 0);
+    assert_eq!(out.cost_usd, 0.0);
+}
+
+#[tokio::test]
+async fn fails_over_when_the_preferred_backend_is_down() {
+    let f = fixture().await;
+    f.cheap.set_behavior(MockBehavior::Down);
+
+    let out = f.router.route(req("hello")).await.unwrap();
+    assert_eq!(out.backend, "steady");
+    assert_eq!(out.failovers, 1);
+    // Retried once on `cheap` (transient error), then moved on.
+    let tried: Vec<_> = out
+        .attempts
+        .iter()
+        .map(|a| (a.backend.as_str(), a.ok))
+        .collect();
+    assert_eq!(
+        tried,
+        vec![("cheap", false), ("cheap", false), ("steady", true)]
+    );
+    assert!(out.cost_usd > 0.0);
+    assert_eq!(f.router.get_metrics().failovers, 1);
+}
+
+#[tokio::test]
+async fn permanent_errors_skip_retries() {
+    let f = fixture().await;
+    f.cheap.set_behavior(MockBehavior::Reject);
+    let out = f.router.route(req("hello")).await.unwrap();
+    assert_eq!(out.backend, "steady");
+    assert_eq!(f.cheap.calls(), 1);
+}
+
+#[tokio::test]
+async fn breaker_opens_then_recovers_through_half_open() {
+    let f = fixture().await;
+    f.cheap.set_behavior(MockBehavior::Down);
+
+    // Pin requests to `cheap` (the only free backend); otherwise its rising
+    // error rate would already steer traffic to `steady` via the score.
+    // 2 attempts per request, threshold 3: opens during the second request.
+    assert!(f.router.route(free_only("a")).await.is_err());
+    assert!(f.router.route(free_only("b")).await.is_err());
+    assert_eq!(breaker_state(&f.router, "cheap"), CircuitState::Open);
+    assert_eq!(f.cheap.calls(), 3);
+    let calls_when_opened = f.cheap.calls();
+
+    // While open, `cheap` is skipped entirely.
+    let out = f.router.route(req("c")).await.unwrap();
+    assert_eq!(out.backend, "steady");
+    assert_eq!(out.failovers, 0);
+    assert_eq!(f.cheap.calls(), calls_when_opened);
+
+    // After the cool-down a probe goes through and closes the breaker.
+    f.cheap.set_behavior(MockBehavior::Normal);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(breaker_state(&f.router, "cheap"), CircuitState::HalfOpen);
+    let out = f.router.route(free_only("d")).await.unwrap();
+    assert_eq!(out.backend, "cheap");
+    assert_eq!(breaker_state(&f.router, "cheap"), CircuitState::Closed);
+}
+
+#[tokio::test]
+async fn all_backends_down_returns_every_attempt() {
+    let f = fixture().await;
+    f.cheap.set_behavior(MockBehavior::Down);
+    f.steady.set_behavior(MockBehavior::Down);
+    match f.router.route(req("x")).await {
+        Err(RouteError::AllFailed { attempts }) => assert_eq!(attempts.len(), 4),
+        other => panic!("expected AllFailed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn max_cost_filters_out_paid_backends() {
+    let f = fixture().await;
+    f.cheap.set_behavior(MockBehavior::Down);
+    let mut r = req("hello");
+    r.max_cost_usd = Some(0.0);
+    // Only `cheap` fits the cost limit, and it is down, so there is nothing
+    // to fall back to.
+    assert!(matches!(
+        f.router.route(r).await,
+        Err(RouteError::AllFailed { .. })
+    ));
+    assert_eq!(f.steady.calls(), 0);
+}
+
+#[tokio::test]
+async fn policy_restricts_tiers_by_task_type() {
+    let cfg =
+        format!("[policy]\ncode = [\"premium\"]\ndefault = [\"economy\", \"premium\"]\n{CONFIG}");
+    let f = fixture_with(&cfg, Store::open(":memory:").await.unwrap()).await;
+
+    let mut r = req("write a function");
+    r.task_type = Some("code".into());
+    assert_eq!(f.router.route(r).await.unwrap().backend, "steady");
+    assert_eq!(f.router.route(req("hi")).await.unwrap().backend, "cheap");
+}
+
+#[tokio::test]
+async fn budget_rejects_or_downgrades() {
+    let budget = |mode: &str| {
+        format!(
+            "[budget]\ndaily_usd = 0.000001\non_exceeded = \"{mode}\"\ndowngrade_tiers = [\"economy\"]\n\n[policy]\ndefault = [\"premium\"]\n{CONFIG}"
+        )
+    };
+
+    let f = fixture_with(&budget("reject"), Store::open(":memory:").await.unwrap()).await;
+    assert!(matches!(
+        f.router.route(req("hello")).await,
+        Err(RouteError::BudgetExceeded { .. })
+    ));
+
+    let f = fixture_with(&budget("downgrade"), Store::open(":memory:").await.unwrap()).await;
+    let out = f.router.route(req("hello")).await.unwrap();
+    assert_eq!(out.backend, "cheap");
+    assert!(out.downgraded);
+}
+
+#[tokio::test]
+async fn cache_serves_repeat_prompts_for_free() {
+    let cfg = CONFIG.replace("enabled = false", "enabled = true");
+    let f = fixture_with(&cfg, Store::open(":memory:").await.unwrap()).await;
+    let first = f.router.route(req("same")).await.unwrap();
+    let second = f.router.route(req("same")).await.unwrap();
+    assert!(!first.cached);
+    assert!(second.cached);
+    assert_eq!(second.response, first.response);
+    assert_eq!(second.cost_usd, 0.0);
+    assert_eq!(f.cheap.calls(), 1);
+}
+
+#[tokio::test]
+async fn breaker_and_metrics_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("router.db");
+    let db = db.to_str().unwrap();
+    let cfg = CONFIG.replace("open_ms = 200", "open_ms = 60000");
+
+    {
+        let f = fixture_with(&cfg, Store::open(db).await.unwrap()).await;
+        f.cheap.set_behavior(MockBehavior::Down);
+        assert!(f.router.route(free_only("a")).await.is_err());
+        assert!(f.router.route(free_only("b")).await.is_err());
+        assert_eq!(breaker_state(&f.router, "cheap"), CircuitState::Open);
+        f.router.route(req("paid")).await.unwrap();
+        f.router.flush().await;
+    }
+
+    // A new process: fresh mocks, same database.
+    let f = fixture_with(&cfg, Store::open(db).await.unwrap()).await;
+    assert_eq!(breaker_state(&f.router, "cheap"), CircuitState::Open);
+    let m = f.router.get_metrics();
+    let cheap = m.backends.iter().find(|b| b.name == "cheap").unwrap();
+    assert_eq!(cheap.totals.errors, 3);
+    assert!((cheap.window.error_rate - 1.0).abs() < 1e-9);
+    assert!(m.spend_today_usd > 0.0);
+
+    // The restored open breaker keeps traffic off `cheap`.
+    let out = f.router.route(req("c")).await.unwrap();
+    assert_eq!(out.backend, "steady");
+    assert_eq!(f.cheap.calls(), 0);
+}

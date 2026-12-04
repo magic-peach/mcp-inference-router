@@ -47,11 +47,13 @@ impl PromptCache {
         if !self.cfg.enabled {
             return None;
         }
-        let hit = self.map.get(key).and_then(|e| {
-            (!self.expired(e.inserted_ms, now_ms)).then(|| e.value.clone())
-        });
+        let hit = self
+            .map
+            .get(key)
+            .and_then(|e| (!self.expired(e.inserted_ms, now_ms)).then(|| e.value.clone()));
         if hit.is_none() {
-            self.map.remove_if(key, |_, e| self.expired(e.inserted_ms, now_ms));
+            self.map
+                .remove_if(key, |_, e| self.expired(e.inserted_ms, now_ms));
         }
         hit
     }

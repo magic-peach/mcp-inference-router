@@ -316,7 +316,10 @@ mod tests {
         assert_eq!(cfg.backends.len(), 1);
         assert_eq!(cfg.retry.max_attempts, 2);
         assert_eq!(cfg.allowed_tiers(Some("code")).unwrap(), ["premium"]);
-        assert_eq!(cfg.allowed_tiers(Some("poetry")).unwrap(), ["standard", "local"]);
+        assert_eq!(
+            cfg.allowed_tiers(Some("poetry")).unwrap(),
+            ["standard", "local"]
+        );
         assert_eq!(cfg.allowed_tiers(None).unwrap(), ["standard", "local"]);
     }
 

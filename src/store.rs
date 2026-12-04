@@ -202,7 +202,10 @@ impl Store {
             });
         }
 
-        for r in sqlx::query("SELECT * FROM totals").fetch_all(&self.pool).await? {
+        for r in sqlx::query("SELECT * FROM totals")
+            .fetch_all(&self.pool)
+            .await?
+        {
             snap.totals.insert(
                 r.get("backend"),
                 Totals {
@@ -215,7 +218,10 @@ impl Store {
             );
         }
 
-        for r in sqlx::query("SELECT * FROM breakers").fetch_all(&self.pool).await? {
+        for r in sqlx::query("SELECT * FROM breakers")
+            .fetch_all(&self.pool)
+            .await?
+        {
             let state: String = r.get("state");
             let Some(state) = CircuitState::parse(&state) else {
                 continue;
@@ -283,7 +289,10 @@ impl StoreWriter {
     }
 
     pub async fn breaker(&self, backend: &str, b: BreakerSnapshot, now_ms: u64) {
-        let _ = self.tx.send(Write::Breaker(backend.to_string(), b, now_ms)).await;
+        let _ = self
+            .tx
+            .send(Write::Breaker(backend.to_string(), b, now_ms))
+            .await;
     }
 
     /// Waits until every write queued before this call has been applied.
@@ -321,7 +330,10 @@ mod tests {
                 .unwrap();
         }
         // Yesterday's spend must not count toward today.
-        store.record_sample("b", &sample(now - DAY_MS, true, 1.0)).await.unwrap();
+        store
+            .record_sample("b", &sample(now - DAY_MS, true, 1.0))
+            .await
+            .unwrap();
         let b = BreakerSnapshot {
             state: CircuitState::Open,
             consecutive_failures: 5,
@@ -333,7 +345,10 @@ mod tests {
         let snap = store.load(3, now).await.unwrap();
         let w = &snap.windows["a"];
         assert_eq!(w.len(), 3);
-        assert_eq!(w.iter().map(|s| s.ts_ms).collect::<Vec<_>>(), vec![now - 98, now - 97, now - 96]);
+        assert_eq!(
+            w.iter().map(|s| s.ts_ms).collect::<Vec<_>>(),
+            vec![now - 98, now - 97, now - 96]
+        );
         assert_eq!(snap.totals["a"].requests, 5);
         assert_eq!(snap.totals["a"].errors, 1);
         assert_eq!(snap.totals["a"].input_tokens, 15);
@@ -345,7 +360,10 @@ mod tests {
     async fn prunes_old_samples_but_keeps_totals() {
         let now = 30 * DAY_MS;
         let store = Store::open(":memory:").await.unwrap();
-        store.record_sample("a", &sample(now - 8 * DAY_MS, true, 0.0)).await.unwrap();
+        store
+            .record_sample("a", &sample(now - 8 * DAY_MS, true, 0.0))
+            .await
+            .unwrap();
         let snap = store.load(10, now).await.unwrap();
         assert!(!snap.windows.contains_key("a"));
         assert_eq!(snap.totals["a"].requests, 1);
@@ -371,7 +389,12 @@ mod tests {
             .record_sample("a", &sample(DAY_MS, true, 0.0))
             .await
             .unwrap();
-        let snap = Store::open(path).await.unwrap().load(10, DAY_MS).await.unwrap();
+        let snap = Store::open(path)
+            .await
+            .unwrap()
+            .load(10, DAY_MS)
+            .await
+            .unwrap();
         assert_eq!(snap.windows["a"].len(), 1);
     }
 }

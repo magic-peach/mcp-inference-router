@@ -288,7 +288,11 @@ mod tests {
 
     #[test]
     fn state_string_round_trips() {
-        for s in [CircuitState::Closed, CircuitState::Open, CircuitState::HalfOpen] {
+        for s in [
+            CircuitState::Closed,
+            CircuitState::Open,
+            CircuitState::HalfOpen,
+        ] {
             assert_eq!(CircuitState::parse(s.as_str()), Some(s));
         }
     }

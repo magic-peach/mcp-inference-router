@@ -54,7 +54,11 @@ async fn openai_parses_text_and_usage() {
 
     set_env("MIR_TEST_OPENAI_KEY");
     let b = backend::build(
-        &cfg(BackendKind::Openai, server.uri(), Some("MIR_TEST_OPENAI_KEY")),
+        &cfg(
+            BackendKind::Openai,
+            server.uri(),
+            Some("MIR_TEST_OPENAI_KEY"),
+        ),
         &reqwest::Client::new(),
     );
     let r = b.complete(&req()).await.unwrap();
@@ -79,7 +83,11 @@ async fn anthropic_parses_text_blocks() {
 
     set_env("MIR_TEST_ANTHROPIC_KEY");
     let b = backend::build(
-        &cfg(BackendKind::Anthropic, server.uri(), Some("MIR_TEST_ANTHROPIC_KEY")),
+        &cfg(
+            BackendKind::Anthropic,
+            server.uri(),
+            Some("MIR_TEST_ANTHROPIC_KEY"),
+        ),
         &reqwest::Client::new(),
     );
     let r = b.complete(&req()).await.unwrap();
@@ -100,7 +108,10 @@ async fn ollama_parses_eval_counts() {
         .mount(&server)
         .await;
 
-    let b = backend::build(&cfg(BackendKind::Ollama, server.uri(), None), &reqwest::Client::new());
+    let b = backend::build(
+        &cfg(BackendKind::Ollama, server.uri(), None),
+        &reqwest::Client::new(),
+    );
     let r = b.complete(&req()).await.unwrap();
     assert_eq!(r.text, "local");
     assert_eq!((r.input_tokens, r.output_tokens), (4, 9));

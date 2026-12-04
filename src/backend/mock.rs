@@ -125,7 +125,10 @@ impl Backend for MockBackend {
                 return Err(BackendError::Transient(format!("{}: down", self.meta.name)));
             }
             MockBehavior::Reject => {
-                return Err(BackendError::Permanent(format!("{}: rejected", self.meta.name)));
+                return Err(BackendError::Permanent(format!(
+                    "{}: rejected",
+                    self.meta.name
+                )));
             }
             MockBehavior::Normal => {}
         }
