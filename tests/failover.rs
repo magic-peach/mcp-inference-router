@@ -571,3 +571,59 @@ async fn chaos_changes_mock_behaviour_and_emits_events() {
         assert!(kinds.iter().any(|x| x == k), "missing {k} in {kinds:?}");
     }
 }
+
+#[tokio::test]
+async fn request_ids_and_decisions_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("ids.db");
+    let db = db.to_str().unwrap();
+
+    let first = fixture_with(CONFIG, Store::open(db).await.unwrap()).await;
+    first.cheap.set_behavior(MockBehavior::Down);
+    let a = first.router.route(req("before restart")).await.unwrap();
+    first.router.flush().await;
+    drop(first);
+
+    let second = fixture_with(CONFIG, Store::open(db).await.unwrap()).await;
+    let b = second.router.route(req("after restart")).await.unwrap();
+    assert!(
+        b.request_id > a.request_id,
+        "ids restart from 1 otherwise: {} then {}",
+        a.request_id,
+        b.request_id
+    );
+    // The old decision is still there, read back from SQLite.
+    let old = second.router.decision(a.request_id).await.expect("stored");
+    assert_eq!(old["backend"], "steady");
+    assert_eq!(old["failovers"], 1);
+    assert_eq!(old["attempts"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        second.router.latest_decision().await.unwrap()["request_id"],
+        b.request_id
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_request_still_records_why() {
+    let f = fixture().await;
+    f.router
+        .route(RouteRequest {
+            max_latency_ms: Some(0),
+            ..req("impossible")
+        })
+        .await
+        .unwrap_err();
+    let d = f.router.latest_decision().await.unwrap();
+    assert_eq!(d["outcome"], "failed");
+    let reasons: Vec<&str> = d["excluded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["reason"].as_str().unwrap())
+        .collect();
+    assert_eq!(reasons.len(), 2, "{d}");
+    assert!(
+        reasons.iter().all(|r| r.contains("max_latency")),
+        "{reasons:?}"
+    );
+}

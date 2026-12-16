@@ -53,6 +53,15 @@ CREATE TABLE IF NOT EXISTS daily_spend (
     day       INTEGER PRIMARY KEY,
     spend_usd REAL NOT NULL
 );
+
+-- One row per routed request: the ranking, exclusions, attempts and cost,
+-- as JSON. Served as router://decisions/{request_id}. Pruned to the last
+-- server.decisions_keep rows.
+CREATE TABLE IF NOT EXISTS decisions (
+    request_id INTEGER PRIMARY KEY,
+    ts_ms      INTEGER NOT NULL,
+    body       TEXT    NOT NULL
+);
 "#;
 
 pub const DAY_MS: u64 = 86_400_000;
@@ -241,6 +250,63 @@ impl Store {
         Ok(snap)
     }
 
+    /// Stores one decision and prunes everything but the newest `keep`.
+    pub async fn save_decision(
+        &self,
+        request_id: u64,
+        ts_ms: u64,
+        body: &str,
+        keep: usize,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO decisions (request_id, ts_ms, body) VALUES (?, ?, ?)
+             ON CONFLICT (request_id) DO UPDATE SET ts_ms = excluded.ts_ms, body = excluded.body",
+        )
+        .bind(request_id as i64)
+        .bind(ts_ms as i64)
+        .bind(body)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM decisions WHERE request_id <=
+               (SELECT request_id FROM decisions ORDER BY request_id DESC LIMIT 1 OFFSET ?)",
+        )
+        .bind(keep as i64)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The stored decision for `request_id`, as JSON text.
+    pub async fn decision(&self, request_id: u64) -> anyhow::Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT body FROM decisions WHERE request_id = ?")
+                .bind(request_id as i64)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    /// The newest stored decision, as JSON text.
+    pub async fn latest_decision(&self) -> anyhow::Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT body FROM decisions ORDER BY request_id DESC LIMIT 1")
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Highest request id ever stored, so a restarted process carries on
+    /// numbering after it instead of reusing ids from 1.
+    pub async fn max_request_id(&self) -> anyhow::Result<u64> {
+        let v: Option<i64> = sqlx::query_scalar("SELECT MAX(request_id) FROM decisions")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(v.unwrap_or(0).max(0) as u64)
+    }
+
     pub async fn spend_for_day(&self, day: u64) -> anyhow::Result<f64> {
         let v: Option<f64> = sqlx::query_scalar("SELECT spend_usd FROM daily_spend WHERE day = ?")
             .bind(day as i64)
@@ -257,6 +323,12 @@ impl Store {
                 let res = match w {
                     Write::Sample(backend, s) => self.record_sample(&backend, &s).await,
                     Write::Breaker(backend, b, now) => self.save_breaker(&backend, &b, now).await,
+                    Write::Decision {
+                        request_id,
+                        ts_ms,
+                        body,
+                        keep,
+                    } => self.save_decision(request_id, ts_ms, &body, keep).await,
                     Write::Flush(done) => {
                         let _ = done.send(());
                         Ok(())
@@ -274,6 +346,12 @@ impl Store {
 enum Write {
     Sample(String, Sample),
     Breaker(String, BreakerSnapshot, u64),
+    Decision {
+        request_id: u64,
+        ts_ms: u64,
+        body: String,
+        keep: usize,
+    },
     Flush(oneshot::Sender<()>),
 }
 
@@ -292,6 +370,18 @@ impl StoreWriter {
         let _ = self
             .tx
             .send(Write::Breaker(backend.to_string(), b, now_ms))
+            .await;
+    }
+
+    pub async fn decision(&self, request_id: u64, ts_ms: u64, body: String, keep: usize) {
+        let _ = self
+            .tx
+            .send(Write::Decision {
+                request_id,
+                ts_ms,
+                body,
+                keep,
+            })
             .await;
     }
 
@@ -396,5 +486,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(snap.windows["a"].len(), 1);
+    }
+
+    #[tokio::test]
+    async fn decisions_are_kept_newest_first_and_pruned() {
+        let store = Store::open(":memory:").await.unwrap();
+        assert_eq!(store.max_request_id().await.unwrap(), 0);
+        assert!(store.latest_decision().await.unwrap().is_none());
+        for id in 1..=5u64 {
+            store
+                .save_decision(id, id * 10, &format!("{{\"id\":{id}}}"), 3)
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.max_request_id().await.unwrap(), 5);
+        assert_eq!(
+            store.latest_decision().await.unwrap().unwrap(),
+            r#"{"id":5}"#
+        );
+        assert!(store.decision(3).await.unwrap().is_some());
+        assert!(store.decision(2).await.unwrap().is_none(), "pruned to 3");
     }
 }

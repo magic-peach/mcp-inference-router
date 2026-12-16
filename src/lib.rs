@@ -7,6 +7,7 @@ pub mod cache;
 pub mod config;
 pub mod console;
 pub mod events;
+pub mod job_schema;
 pub mod metrics;
 pub mod router;
 pub mod scoring;

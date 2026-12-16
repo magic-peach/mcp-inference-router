@@ -164,20 +164,11 @@ const usd = (v) => v == null ? "–" : (v === 0 ? "$0" : v < 0.01 ? "$" + v.toFi
 const ms = (v) => v == null ? "–" : v < 10 ? v.toFixed(1) + " ms" : Math.round(v) + " ms";
 const pct = (v) => (v * 100).toFixed(0) + "%";
 
-const JOB_SCHEMA = {
-  type: "object",
-  required: ["title", "employment_type", "stipend_inr_month", "post_conversion_inr_month", "work_mode", "locations"],
-  properties: {
-    title: { type: "string" },
-    employment_type: { enum: ["internship", "full_time", "contract"] },
-    stipend_inr_month: { type: ["integer", "null"], minimum: 0 },
-    post_conversion_inr_month: { type: ["integer", "null"], minimum: 0 },
-    work_mode: { enum: ["on_site", "remote", "hybrid"] },
-    locations: { type: "array", items: { type: "string" } }
-  },
-  additionalProperties: false
-};
-$("schema").value = JSON.stringify(JOB_SCHEMA, null, 2);
+// The extraction schema comes from the server (src/job_schema.rs), the same
+// one the extract_job_fields MCP prompt hands out.
+fetch("/api/job_schema").then((r) => r.json())
+  .then((schema) => { $("schema").value = JSON.stringify(schema, null, 2); })
+  .catch(() => { $("schema").value = ""; $("schema").placeholder = "Couldn't load the job schema from the server."; });
 $("structured").addEventListener("change", () => { $("schema").disabled = !$("structured").checked; });
 
 async function api(path, body) {
@@ -297,6 +288,7 @@ $("btn-route").onclick = () => run(null, async () => {
       ${o.cached ? `<span class="ok">cache hit</span>` : ""}${o.downgraded ? `<span class="warn">budget downgrade</span>` : ""}
     </div>
     ${o.attempts.length ? attemptsHtml(o.attempts) : ""}
+    <div class="hint">Stored as <code>router://decisions/${o.request_id}</code> (<a href="/api/decisions/${o.request_id}" target="_blank" rel="noopener">open</a>)</div>
     <pre>${esc(o.parsed ? JSON.stringify(o.parsed, null, 2) : o.response)}</pre>`;
 });
 

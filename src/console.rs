@@ -10,6 +10,8 @@
 //! | `POST /api/route`, `/api/explain`, `/api/batch` | the MCP tools, over HTTP |
 //! | `POST /api/chaos` | `{"backend", "mode"}`; mock backends only |
 //! | `GET /api/events` | server-sent events for every routing decision |
+//! | `GET /api/decisions/latest`, `/api/decisions/{id}` | stored decisions, as `router://decisions/...` serves them |
+//! | `GET /api/job_schema` | the job-posting extraction schema (shared with the `extract_job_fields` prompt) |
 //!
 //! It binds to `server.metrics_addr` (loopback by default). There is no
 //! auth, so keep it on localhost: `/api/route` spends real money on real
@@ -19,7 +21,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
@@ -54,6 +56,9 @@ pub fn app(router: Arc<Router>, telemetry: Arc<Telemetry>) -> HttpRouter {
         .route("/api/batch", post(batch))
         .route("/api/chaos", post(chaos))
         .route("/api/events", get(events))
+        .route("/api/decisions/latest", get(latest_decision))
+        .route("/api/decisions/{id}", get(decision))
+        .route("/api/job_schema", get(job_schema))
         .with_state(AppState { router, telemetry })
 }
 
@@ -152,6 +157,24 @@ async fn chaos(State(s): State<AppState>, Json(b): Json<ChaosBody>) -> Response 
         Ok(()) => Json(serde_json::json!({ "backend": b.backend, "mode": b.mode })).into_response(),
         Err(e) => error(StatusCode::BAD_REQUEST, e),
     }
+}
+
+async fn latest_decision(State(s): State<AppState>) -> Response {
+    match s.router.latest_decision().await {
+        Some(d) => Json(d).into_response(),
+        None => error(StatusCode::NOT_FOUND, "no requests routed yet"),
+    }
+}
+
+async fn decision(State(s): State<AppState>, Path(id): Path<u64>) -> Response {
+    match s.router.decision(id).await {
+        Some(d) => Json(d).into_response(),
+        None => error(StatusCode::NOT_FOUND, format!("no stored decision {id}")),
+    }
+}
+
+async fn job_schema() -> Json<serde_json::Value> {
+    Json(crate::job_schema::job_schema())
 }
 
 async fn events(State(s): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {

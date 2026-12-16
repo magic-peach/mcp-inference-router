@@ -46,6 +46,9 @@ pub struct ServerConfig {
     /// Output-token estimate used for pre-flight cost checks.
     #[serde(default = "default_max_tokens")]
     pub default_max_tokens: u32,
+    /// Routing decisions kept in SQLite for `router://decisions/{id}`.
+    #[serde(default = "default_decisions_keep")]
+    pub decisions_keep: usize,
 }
 
 impl Default for ServerConfig {
@@ -55,6 +58,7 @@ impl Default for ServerConfig {
             metrics_addr: default_metrics_addr(),
             metrics_window: default_window(),
             default_max_tokens: default_max_tokens(),
+            decisions_keep: default_decisions_keep(),
         }
     }
 }
@@ -70,6 +74,9 @@ fn default_window() -> usize {
 }
 fn default_max_tokens() -> u32 {
     512
+}
+fn default_decisions_keep() -> usize {
+    500
 }
 
 /// `score = w_cost * cost_usd + w_latency * p95_ms + w_errors * error_rate`.

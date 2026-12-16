@@ -10,22 +10,49 @@ Built with [`rmcp`](https://crates.io/crates/rmcp) (the official Rust MCP SDK), 
 
 The design doc, [docs/DESIGN.md](docs/DESIGN.md), covers the alternatives considered, the failure modes and the open issues.
 
-## Tools
+## MCP surface
 
-| Tool | Arguments | Returns |
+The server declares three capabilities: `tools`, `resources` (with `subscribe`) and `prompts`.
+
+### Tools
+
+Every tool advertises an `outputSchema` that its `structuredContent` matches (checked in `tests/mcp_stdio.rs`), and carries annotations, so a client can tell which calls are safe to make without asking:
+
+| Tool | Arguments | Returns | read-only | idempotent | open-world |
+|---|---|---|:-:|:-:|:-:|
+| `route_completion` | `prompt`, `task_type?`, `max_cost?` (USD), `max_latency_ms?`, `max_tokens?`, `tenant?`, `response_schema?` | response text, `parsed` JSON (with a schema), `request_id`, chosen backend/model/tier, total cost, latency, tokens, failovers, every attempt made (with its cost, and whether it was a repair), and `cached`/`downgraded` flags | no | no | yes |
+| `route_batch` | `items[]` (`prompt`, `task_type?`, `tenant?`, `max_cost?`), `defaults?`, `concurrency?` | per-item results in input order, plus total cost, failovers, cache hits and requests per backend | no | no | yes |
+| `explain_route` | same as `route_completion` | dry run: the order backends would be tried in, with scores, and the reason every other backend was left out. Calls nothing. | yes | yes | no |
+| `list_backends` | none | per backend: health, circuit state (and time until the next probe), current score and its inputs | yes | yes | no |
+| `get_metrics` | none | per backend: p50/p95 latency, error rate, tokens and spend; today's spend against the budget; cache hits, failovers, invalid outputs caught and repairs | yes | yes | no |
+| `tenant_usage` | none | spend, requests, cache hits and failovers per `tenant`, most expensive first | yes | yes | no |
+
+The two routing tools are not read-only (they spend money and change the router's statistics) but are not destructive either (`destructiveHint: false`): they only add. They are open-world because they call outside providers.
+
+### Resources
+
+| URI | What | Subscribable |
+|---|---|:-:|
+| `router://backends` | the same data as `list_backends` | yes: updated when a breaker changes state |
+| `router://metrics` | the same data as `get_metrics` | yes: updated after every request |
+| `router://decisions/latest` | the explanation of the most recent request | yes: updated after every request |
+| `router://decisions/{request_id}` (template) | the explanation of a past request | no (a past decision doesn't change) |
+| `router://tenants/{tenant}` (template) | one tenant's usage | no |
+
+All are `application/json`. An unknown URI, request id or tenant returns `-32002` (resource not found).
+
+### Prompts
+
+| Prompt | Arguments | Returns |
 |---|---|---|
-| `route_completion` | `prompt`, `task_type?`, `max_cost?` (USD), `max_latency_ms?`, `max_tokens?`, `tenant?`, `response_schema?` | response text, `parsed` JSON (with a schema), chosen backend/model/tier, total cost, latency, tokens, failovers, every attempt made (with its cost, and whether it was a repair), and `cached`/`downgraded` flags |
-| `route_batch` | `items[]` (`prompt`, `task_type?`, `tenant?`, `max_cost?`), `defaults?`, `concurrency?` | per-item results in input order, plus total cost, failovers, cache hits and requests per backend |
-| `explain_route` | same as `route_completion` | dry run: the order backends would be tried in, with scores, and the reason every other backend was left out. Calls nothing. |
-| `list_backends` | none | per backend: health, circuit state (and time until the next probe), current score and its inputs |
-| `get_metrics` | none | per backend: p50/p95 latency, error rate, tokens and spend; today's spend against the budget; cache hits, failovers and invalid outputs caught |
-| `tenant_usage` | none | spend, requests, cache hits and failovers per `tenant`, most expensive first |
+| `extract_job_fields` | `posting_text`, `source_url?` | one user message with the extraction rules and the posting, plus the job schema in `_meta.response_schema` (and `task_type: "extract"`), ready to pass to `route_completion` |
 
 ## What's new in this version
 
 | Feature | Why it matters for an agent product |
 |---|---|
 | **Structured outputs** (`response_schema`) | The router asks for JSON, extracts it (fences and chatter included), and validates it against the schema. A reply that breaks the schema fails over to the next backend and counts against that backend's error rate, *without* tripping its breaker (the backend is up; its output is wrong). Callers get `parsed`, which they can trust. Built for jobs like pulling stipend, post-conversion pay, work mode and location out of a posting into separate fields. |
+| **Resources, prompts, annotations** | `router://decisions/{request_id}` and `router://decisions/latest` keep the explanation of every request; `router://backends` notifies subscribers when a breaker changes state; the `extract_job_fields` prompt; read-only/idempotent/open-world hints and a checked `outputSchema` on every tool. See [below](#resources-prompts-and-annotations). |
 | **Repair before failover** (`[structured] repair_attempts`) | A reply that breaks the schema is sent back to the *same* backend once, with the validator's errors, before the router pays a pricier backend to redo the whole extraction. See [below](#repair-before-failover). |
 | **`explain_route`** | A dry run of the routing decision: the ranked backends with their scores, and a reason for every backend that was left out (policy tier, open breaker, `max_cost`, `max_latency_ms`, budget). Every no has a reason. |
 | **Per-tenant cost** (`tenant`, `budget.per_tenant_daily_usd`) | Attribute spend to a candidate, a job or a customer and cap it per day. `tenant_usage` answers "what does one user cost us per morning?". |
@@ -52,7 +79,40 @@ cargo run --release -- --config configs/router.demo.toml --console
 5. Set `economy` to **garbage_once** and route again: the first reply has `stipend_inr_month` as the text `"75k"`, the attempt shows `invalid_output`, and a **repair** call to economy fixes it. No failover, and the attempts list both calls with their cost.
 6. Wait a few seconds (the 4 s error half-life lets economy's score recover from step 5; right after an invalid reply, `local` outscores it and economy isn't tried at all), then set `economy` to **garbage**: the reply isn't JSON, the repair isn't either, and only then does the next backend answer. The breaker stays closed throughout, because economy is up; its output is wrong.
 
-The console API is the same router the MCP tools use: `GET /api/backends`, `/api/metrics`, `/api/tenants`, `/api/events` (SSE), `POST /api/route`, `/api/explain`, `/api/batch`, `/api/chaos`. It has no auth, so keep it on loopback.
+The console API is the same router the MCP tools use: `GET /api/backends`, `/api/metrics`, `/api/tenants`, `/api/events` (SSE), `/api/decisions/latest`, `/api/decisions/{id}`, `/api/job_schema`, `POST /api/route`, `/api/explain`, `/api/batch`, `/api/chaos`. It has no auth, so keep it on loopback.
+
+## Resources, prompts and annotations
+
+*Why it matters:* "why did I get this match?" becomes something a client can read back later over MCP, not a log line. Every no has a reason, and the reasons are kept.
+
+**Decisions as resources.** Each request gets a `request_id` (in the tool result) and a stored decision: the task type and tenant, the policy tiers, the ranking with scores, every backend left out with its reason, every attempt (with cost, and whether it was a repair), the backend that answered, total cost and latency, or the error. Rejected requests are stored too, so "why did this fail?" has an answer. Read it with `router://decisions/{request_id}`, or `router://decisions/latest` for the most recent one:
+
+```json
+{ "request_id": 1, "outcome": "routed", "task_type": "chat", "backend": "economy", "failovers": 0,
+  "excluded": [{ "backend": "premium", "reason": "tier premium not allowed" }], ... }
+```
+
+Decisions live in SQLite (the last `server.decisions_keep`, default 500) with the newest 64 also in memory, so they survive restarts. **Request ids carry on across restarts**: the router starts numbering after the highest id in the database. Before, every process started at 1, so a stored decision would have been overwritten by the next process's request 1. Only the first 120 characters of the prompt are stored, and none of the response: prompts can carry a candidate's personal details, and the explanation doesn't need them.
+
+**Subscriptions.** `resources/subscribe` on `router://backends` gets a `notifications/resources/updated` whenever a breaker opens, goes half-open or closes; on `router://metrics` or `router://decisions/latest`, after every request. This is the legacy subscription mechanism (protocol versions up to 2025-11-25), which current clients use; see DESIGN §7.6 for `subscriptions/listen`.
+
+**The `extract_job_fields` prompt** hands a client the extraction instructions and the schema in one call. The schema is defined once, in `src/job_schema.rs`, and the web console loads it from `GET /api/job_schema`, so the prompt and the console can't drift apart. It keeps stipend and post-conversion pay in separate fields, says to convert LPA to a monthly figure, says a list of cities is not "hybrid", and says not to infer anything about the candidate.
+
+**Annotations and output schemas.** See the [tools table](#tools). `tests/mcp_stdio.rs` calls every tool, validates its `structuredContent` against its `outputSchema`, and checks that each schema is not vacuous (dropping a required field fails it).
+
+### Showing it in Claude Code
+
+1. Register the server with the demo config (absolute paths; local scope is the default):
+
+   ```bash
+   cargo build --release
+   claude mcp add --transport stdio inference-router -- \
+     "$PWD/target/release/mcp-inference-router" --config "$PWD/configs/router.demo.toml"
+   ```
+
+   The demo config's `db_path` is relative, so start `claude` from the repo root. `/mcp` should show `inference-router` as connected.
+2. Type `/`: the prompt is listed as `/inference-router:extract_job_fields (MCP)`. Arguments go after the command, separated by spaces, in the prompt's order (`posting_text`, then `source_url`), for example `/mcp__inference-router__extract_job_fields "SWE Intern, 6 months, PPO. Stipend ₹75,000/month; ₹1.5L/month on conversion. Gurugram."`. Claude gets the extraction message and calls `route_completion` with the schema.
+3. Type `@` and pick `inference-router:router://decisions/latest` from the menu (resources appear next to files), or type `@inference-router:router://decisions/latest` yourself, and ask "why did that go to economy?". The answer comes from the stored decision.
 
 ## Repair before failover
 
@@ -121,7 +181,8 @@ flowchart LR
 | `store.rs` | SQLite schema, startup reload, background writer. |
 | `cache.rs`, `budget.rs` | Prompt cache with TTL; UTC-day spend tracking. |
 | `router.rs` | Ties it together: selection, retries, failover, accounting. |
-| `server.rs` | The six MCP tools. |
+| `server.rs` | The six MCP tools (with annotations), the resources and subscriptions, and the `extract_job_fields` prompt. |
+| `job_schema.rs` | The job-posting schema shared by the prompt and the console. |
 | `structured.rs` | JSON extraction from replies, schema validation, and schema-driven mock replies. |
 | `events.rs` | Broadcast channel of routing events for the console. |
 | `console.rs` | Web console, JSON API, SSE event stream and `/metrics`. |
@@ -320,10 +381,10 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-- **Unit tests (44):** structured-output extraction, validation, repair prompts and schema synthesis, decayed error rate, and breaker transitions (threshold, cool-down, probe limit, reopen, snapshot round-trip), scoring (weighted sum, filters, weight sensitivity, tie order), percentiles and window bounds, cache TTL/eviction/key, budget rollover and overshoot, SQLite round-trip/pruning/reopen, config validation, Prometheus rendering, mock behaviour.
-- **`tests/failover.rs` (21):** mock backends with scripted outages prove failover, invalid structured output being repaired on the same backend (and failing over when the repair fails) without tripping the breaker, a repair costing less than a failover, `explain_route` reasons, per-tenant attribution and caps, batch ordering, chaos events, retry vs. no-retry on transient vs. permanent errors, error-rate steering before the breaker trips, breaker open → half-open → closed, all-down errors, `max_cost` filtering, task_type policy, budget reject/downgrade, downgrade fallback under budget pressure, cache hits, and **breaker and metrics surviving a restart** against the same SQLite file.
+- **Unit tests (47):** structured-output extraction, validation, repair prompts and schema synthesis, decayed error rate, and breaker transitions (threshold, cool-down, probe limit, reopen, snapshot round-trip), scoring (weighted sum, filters, weight sensitivity, tie order), percentiles and window bounds, cache TTL/eviction/key, budget rollover and overshoot, SQLite round-trip/pruning/reopen, config validation, Prometheus rendering, mock behaviour.
+- **`tests/failover.rs` (23):** request ids and stored decisions surviving a restart, a rejected request still recording why, mock backends with scripted outages prove failover, invalid structured output being repaired on the same backend (and failing over when the repair fails) without tripping the breaker, a repair costing less than a failover, `explain_route` reasons, per-tenant attribution and caps, batch ordering, chaos events, retry vs. no-retry on transient vs. permanent errors, error-rate steering before the breaker trips, breaker open → half-open → closed, all-down errors, `max_cost` filtering, task_type policy, budget reject/downgrade, downgrade fallback under budget pressure, cache hits, and **breaker and metrics surviving a restart** against the same SQLite file.
 - **`tests/http_backends.rs` (6):** OpenAI/Groq, Anthropic and Ollama wire formats against `wiremock`, plus status-code classification and the empty-completion case.
-- **`tests/mcp_stdio.rs` (2):** spawns the real binary and speaks MCP JSON-RPC over stdio: tool list, failover through `route_completion`, and tool errors.
+- **`tests/mcp_stdio.rs` (6):** spawns the real binary and speaks MCP JSON-RPC over stdio: declared capabilities, tool list, failover through `route_completion`, tool errors, every tool's annotations and its output validated against its `outputSchema`, resources and templates (including not-found errors), `resources/subscribe` notifications when a breaker opens (and none after unsubscribing), and the `extract_job_fields` prompt.
 - **`tests/live_router.rs` (1, ignored by default):** the full router over real HTTP against a local Ollama server. A backend with an unknown model fails with a real 404, which must be treated as permanent (not retried) before the router fails over to the OpenAI adapter pointed at Ollama's OpenAI-compatible `/v1`. The test then checks a cache hit and that the failure is still remembered after a restart from SQLite.
 - **`tests/live.rs` (4, ignored by default):** real calls to OpenAI, Anthropic, Groq and a local Ollama server. Each one skips if its key is unset or its server is unreachable.
 
@@ -417,7 +478,7 @@ See `router.toml`; every key is commented there. Summary:
 
 | Section | Keys |
 |---|---|
-| `[server]` | `db_path`, `metrics_addr`, `metrics_window`, `default_max_tokens` |
+| `[server]` | `db_path`, `metrics_addr`, `metrics_window`, `default_max_tokens`, `decisions_keep` |
 | `[scoring]` | `w_cost`, `w_latency`, `w_errors` |
 | `[breaker]` | `failure_threshold`, `open_ms`, `half_open_max_calls`, `success_threshold` |
 | `[retry]` | `max_attempts` (per backend), `base_delay_ms`, `max_delay_ms` |

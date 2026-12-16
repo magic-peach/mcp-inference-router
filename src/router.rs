@@ -276,7 +276,18 @@ pub struct Router {
     next_id: AtomicU64,
     events: EventBus,
     tenants: DashMap<String, TenantState>,
+    /// Read handle for stored decisions (writes go through `writer`).
+    store: Store,
+    /// The last few decisions as JSON, newest last, so a resource read right
+    /// after a request doesn't wait on the SQLite writer.
+    recent: std::sync::Mutex<std::collections::VecDeque<(u64, String)>>,
 }
+
+/// Decisions kept in memory; older ones are read back from SQLite.
+const RECENT_DECISIONS: usize = 64;
+/// Only this much of the prompt is stored with a decision. Prompts can hold
+/// a candidate's personal data, and the explanation doesn't need them.
+const PROMPT_PREVIEW_CHARS: usize = 120;
 
 /// Prompt size used for the reference score in `list_backends`.
 const REFERENCE_PROMPT_TOKENS: u32 = 250;
@@ -344,11 +355,16 @@ impl Router {
             "router state loaded"
         );
         telemetry.set_spend_today(snap.spend_today_usd);
+        // Request ids name stored decisions (router://decisions/{id}), so a
+        // restarted process must not hand out ids that are already taken.
+        let first_id = store.max_request_id().await? + 1;
 
         Ok(Self {
             cache: PromptCache::new(cfg.cache),
             budget: Budget::new(cfg.budget.daily_usd, snap.spend_today_usd, now),
-            writer: store.spawn_writer(),
+            writer: store.clone().spawn_writer(),
+            store,
+            recent: std::sync::Mutex::new(std::collections::VecDeque::new()),
             cfg,
             slots,
             stats,
@@ -360,7 +376,7 @@ impl Router {
             invalid_outputs: AtomicU64::new(0),
             repairs: AtomicU64::new(0),
             repairs_succeeded: AtomicU64::new(0),
-            next_id: AtomicU64::new(1),
+            next_id: AtomicU64::new(first_id),
             events: EventBus::new(),
             tenants: DashMap::new(),
         })
@@ -383,7 +399,15 @@ impl Router {
     #[tracing::instrument(skip_all, fields(task_type = req.task_type.as_deref().unwrap_or("-")))]
     pub async fn route(&self, req: RouteRequest) -> Result<RouteOutcome, RouteError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let result = self.route_inner(id, req).await;
+        let ts_ms = now_ms();
+        let head = DecisionHead {
+            task_type: req.task_type.clone(),
+            tenant: req.tenant.clone(),
+            structured: req.response_schema.is_some(),
+            prompt_preview: req.prompt.chars().take(PROMPT_PREVIEW_CHARS).collect(),
+        };
+        let mut trace = Trace::default();
+        let result = self.route_inner(id, req, &mut trace).await;
         if let Err(e) = &result {
             self.events.publish(RouteEvent::Failed {
                 id,
@@ -391,15 +415,23 @@ impl Router {
                 error: e.to_string(),
             });
         }
+        self.remember(Decision::new(id, ts_ms, head, trace, &result))
+            .await;
         result
     }
 
-    async fn route_inner(&self, id: u64, req: RouteRequest) -> Result<RouteOutcome, RouteError> {
+    async fn route_inner(
+        &self,
+        id: u64,
+        req: RouteRequest,
+        trace: &mut Trace,
+    ) -> Result<RouteOutcome, RouteError> {
         let started = Instant::now();
         let now = now_ms();
         self.routed.fetch_add(1, Ordering::Relaxed);
         let max_tokens = req.max_tokens.unwrap_or(self.cfg.server.default_max_tokens);
         let task_type = req.task_type.as_deref();
+        trace.allowed_tiers = self.cfg.allowed_tiers(task_type).map(<[String]>::to_vec);
         if let Some(schema) = &req.response_schema {
             structured::check_schema(schema).map_err(RouteError::InvalidSchema)?;
         }
@@ -463,13 +495,18 @@ impl Router {
             ranked,
             fallback_start,
             excluded,
-        } = self.select(&req, max_tokens, now)?;
+        } = self.select(&req, max_tokens, now).map_err(|(e, reasons)| {
+            trace.excluded = to_exclusions(&reasons);
+            e
+        })?;
+        trace.ranked = self.describe_ranking(&req, max_tokens, &ranked, fallback_start);
+        trace.excluded = to_exclusions(&excluded);
         debug!(candidates = ?ranked.iter().map(|(i, s)| (self.slots[*i].backend.name(), *s)).collect::<Vec<_>>(), "ranked");
         self.events.publish(RouteEvent::Ranked {
             id,
             ts_ms: now,
-            candidates: self.describe_ranking(&req, max_tokens, &ranked, fallback_start),
-            excluded: to_exclusions(&excluded),
+            candidates: trace.ranked.clone(),
+            excluded: trace.excluded.clone(),
         });
 
         let mut attempts = Vec::new();
@@ -645,6 +682,55 @@ impl Router {
         }
     }
 
+    /// The stored explanation of a past request: what was ranked, what was
+    /// left out and why, every attempt and the cost. Recent decisions come
+    /// from memory; older ones (and those from before a restart) from SQLite.
+    pub async fn decision(&self, request_id: u64) -> Option<serde_json::Value> {
+        let hit = self
+            .recent
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(id, _)| *id == request_id)
+            .map(|(_, body)| body.clone());
+        let body = match hit {
+            Some(b) => b,
+            None => self.store.decision(request_id).await.ok().flatten()?,
+        };
+        serde_json::from_str(&body).ok()
+    }
+
+    /// The most recent decision, or `None` before the first request.
+    pub async fn latest_decision(&self) -> Option<serde_json::Value> {
+        let hit = self.recent.lock().unwrap().back().map(|(_, b)| b.clone());
+        let body = match hit {
+            Some(b) => b,
+            None => self.store.latest_decision().await.ok().flatten()?,
+        };
+        serde_json::from_str(&body).ok()
+    }
+
+    async fn remember(&self, d: Decision) {
+        let Ok(body) = serde_json::to_string(&d) else {
+            return;
+        };
+        {
+            let mut recent = self.recent.lock().unwrap();
+            recent.push_back((d.request_id, body.clone()));
+            while recent.len() > RECENT_DECISIONS {
+                recent.pop_front();
+            }
+        }
+        self.writer
+            .decision(d.request_id, d.ts_ms, body, self.cfg.server.decisions_keep)
+            .await;
+    }
+
+    /// One tenant's usage, or `None` if it has made no requests.
+    pub fn tenant(&self, tenant: &str) -> Option<TenantUsage> {
+        self.tenants().into_iter().find(|t| t.tenant == tenant)
+    }
+
     pub fn tenants(&self) -> Vec<TenantUsage> {
         let now = now_ms();
         let mut out: Vec<TenantUsage> = self
@@ -794,7 +880,7 @@ impl Router {
         req: &RouteRequest,
         max_tokens: u32,
         now: u64,
-    ) -> Result<Selection, RouteError> {
+    ) -> Result<Selection, (RouteError, Vec<String>)> {
         match self.select_quiet(req, max_tokens, now) {
             Ok(sel) => {
                 if sel.fallback_start == 0 && !sel.ranked.is_empty() {
@@ -802,11 +888,11 @@ impl Router {
                 }
                 Ok(sel)
             }
-            Err((e, _)) => {
+            Err((e, reasons)) => {
                 if matches!(e, RouteError::BudgetExceeded { .. }) {
                     self.telemetry.budget_rejected();
                 }
-                Err(e)
+                Err((e, reasons))
             }
         }
     }
@@ -1319,6 +1405,92 @@ impl Router {
 
     fn slot(&self, name: &str) -> Option<&Slot> {
         self.slots.iter().find(|s| s.backend.name() == name)
+    }
+}
+
+/// What `route` learns about a request as it goes, for its [`Decision`].
+#[derive(Default)]
+struct Trace {
+    allowed_tiers: Option<Vec<String>>,
+    ranked: Vec<RankedCandidate>,
+    excluded: Vec<Exclusion>,
+}
+
+/// The request fields a decision keeps.
+struct DecisionHead {
+    task_type: Option<String>,
+    tenant: Option<String>,
+    structured: bool,
+    prompt_preview: String,
+}
+
+/// The full explanation of one past request, served as
+/// `router://decisions/{request_id}`: the ranking, every backend left out
+/// and why, every attempt, and what it cost. Holds a prompt preview only.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct Decision {
+    pub request_id: u64,
+    pub ts_ms: u64,
+    /// "routed", "cache_hit" or "failed".
+    pub outcome: &'static str,
+    pub task_type: Option<String>,
+    pub tenant: Option<String>,
+    pub structured: bool,
+    pub prompt_preview: String,
+    /// Tiers the task_type policy allowed (`None` = all).
+    pub allowed_tiers: Option<Vec<String>>,
+    /// The order backends were to be tried in, best first.
+    pub ranked: Vec<RankedCandidate>,
+    /// Every backend left out, with the reason.
+    pub excluded: Vec<Exclusion>,
+    pub attempts: Vec<Attempt>,
+    pub backend: Option<String>,
+    pub cost_usd: f64,
+    pub latency_ms: Option<f64>,
+    pub failovers: u32,
+    pub downgraded: bool,
+    /// An invalid reply was fixed by a repair call on the same backend.
+    pub repaired: bool,
+    pub error: Option<String>,
+}
+
+impl Decision {
+    fn new(
+        request_id: u64,
+        ts_ms: u64,
+        head: DecisionHead,
+        trace: Trace,
+        result: &Result<RouteOutcome, RouteError>,
+    ) -> Self {
+        let (outcome, attempts, error) = match result {
+            Ok(o) if o.cached => ("cache_hit", vec![], None),
+            Ok(o) => ("routed", o.attempts.clone(), None),
+            Err(RouteError::AllFailed { attempts }) => {
+                ("failed", attempts.clone(), Some(summarize(attempts)))
+            }
+            Err(e) => ("failed", vec![], Some(e.to_string())),
+        };
+        let ok = result.as_ref().ok();
+        Self {
+            request_id,
+            ts_ms,
+            outcome,
+            task_type: head.task_type,
+            tenant: head.tenant,
+            structured: head.structured,
+            prompt_preview: head.prompt_preview,
+            allowed_tiers: trace.allowed_tiers,
+            ranked: trace.ranked,
+            excluded: trace.excluded,
+            repaired: attempts.iter().any(|a| a.repaired),
+            cost_usd: attempts.iter().map(|a| a.cost_usd).sum(),
+            attempts,
+            backend: ok.map(|o| o.backend.clone()),
+            latency_ms: ok.map(|o| o.latency_ms),
+            failovers: ok.map_or(0, |o| o.failovers),
+            downgraded: ok.is_some_and(|o| o.downgraded),
+            error,
+        }
     }
 }
 

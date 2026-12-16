@@ -241,6 +241,41 @@ usually still quicker than the pricier backend's full call, but a caller with
 a tight `max_latency_ms` and an expensive budget might prefer to fail over.
 `repair_attempts = 0` gives that behaviour.
 
+### 5.10 Decisions as resources, not just tool output
+
+Every `route_completion` result already says what happened (attempts,
+failovers, cost). But a tool result belongs to one turn of one conversation:
+once it scrolls away, "why did this go to economy?" can't be answered. MCP
+resources are the right shape for state a client reads *later*: they have
+stable URIs, the user can attach them (`@` in Claude Code), and a client can
+subscribe to them. So each request's explanation is stored and served as
+`router://decisions/{request_id}`, with `router://decisions/latest` as a fixed
+URI for the common case.
+
+*Alternatives:* a `get_decision` tool (works, but a tool call is an action
+the model takes, while a resource is context the user or client attaches);
+logs only (unreadable over MCP).
+
+*What is stored:* the ranking with scores, every exclusion with its reason,
+every attempt and the cost, as one JSON row per request in SQLite, pruned to
+`server.decisions_keep` (500). Rejected requests are stored too. Only a
+120-character prompt preview is kept, and no response text: prompts may hold
+a candidate's personal details, and the explanation doesn't need them.
+
+*Ids:* request ids used to start at 1 in every process. With ids naming
+stored rows, that would have overwritten the previous process's decisions
+(and made `router://decisions/3` mean different things on either side of a
+restart). The router now starts after the highest id in the database. Two
+processes sharing one database (§5.6) can still both take the same next id;
+the later write wins. Keying by a random id would fix that, at the cost of
+ids nobody can read out on a call.
+
+*Subscriptions:* `router://backends` changes when a breaker changes state,
+and `router://metrics` and `router://decisions/latest` after every request;
+the server sends `notifications/resources/updated` for whichever of those the
+client subscribed to. A past decision never changes, so the templates are not
+subscribable.
+
 ## 6. Failure modes
 
 | Failure | Detection | Behaviour |
@@ -308,14 +343,25 @@ verified against a real server (Ollama's `/v1`, in CI). The Anthropic adapter
 and OpenAI's own endpoint are verified only against recorded wire formats
 until the `Live providers` workflow runs with those keys.
 
+### 7.6 Subscriptions use the legacy mechanism
+
+Resource subscriptions use `resources/subscribe` and
+`notifications/resources/updated`, which is what clients on protocol versions
+up to 2025-11-25 speak. Protocol 2026-07-28 replaces them with a single
+long-lived `subscriptions/listen` request (rmcp 3.12 marks `subscribe` and
+`unsubscribe` deprecated, and exposes `accepted_subscription_filter` plus
+`listen` instead). Supporting both means implementing `listen` and sending
+updates through its subscription sink. It is not done yet: no client used
+with this server speaks 2026-07-28 today.
+
 ## 8. Testing strategy
 
 | Layer | What it covers | Runs |
 |---|---|---|
-| Unit (44) | breaker state machine, scoring, percentiles, cache, budget rollover, SQLite round-trip, config validation, JSON extraction and validation, repair prompts, mock modes | every push |
-| `tests/failover.rs` (21) | scripted mock outages: failover, retry vs. no-retry, breaker cycle, budget, cache, restart persistence, invalid output, repair vs. failover cost, tenants, batches, chaos | every push |
+| Unit (47) | breaker state machine, scoring, percentiles, cache, budget rollover, SQLite round-trip, config validation, JSON extraction and validation, repair prompts, mock modes | every push |
+| `tests/failover.rs` (23) | scripted mock outages: failover, retry vs. no-retry, breaker cycle, budget, cache, restart persistence (including request ids and decisions), invalid output, repair vs. failover cost, tenants, batches, chaos | every push |
 | `tests/http_backends.rs` (6) | each adapter's wire format, status-code classification and empty completions against `wiremock` | every push |
-| `tests/mcp_stdio.rs` (2) | the real binary over MCP JSON-RPC on stdio | every push |
+| `tests/mcp_stdio.rs` (6) | the real binary over MCP JSON-RPC on stdio: capabilities, tools, annotations and `outputSchema` checks, resources, subscriptions, prompts | every push |
 | `tests/live_router.rs` (1) | full router over real HTTP: a real 404 handled as permanent and failed over, the OpenAI adapter against a real server, cache hit, state reloaded from SQLite after a restart | CI, against Ollama installed on the runner |
 | `tests/live.rs` (4) | one real call per provider (OpenAI, Anthropic, Groq, Ollama) | Ollama in CI; hosted providers weekly and on demand with repository secrets |
 | `bench/` | 500 mixed requests over four mocks with outages and a budget | full run locally; a 200-request smoke run in CI |
