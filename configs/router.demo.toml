@@ -1,0 +1,83 @@
+# Demo config for the web console: four mock backends, a fast breaker so
+# failover and recovery are visible within seconds, an `extract` policy for
+# structured job-posting extraction, and per-tenant budgets.
+#
+#   cargo run --release -- --config configs/router.demo.toml --console
+#   open http://127.0.0.1:9464/
+
+[server]
+db_path = "router-demo.db"
+metrics_addr = "127.0.0.1:9464"
+metrics_window = 50
+
+[scoring]
+w_cost = 1000.0
+w_latency = 0.001
+w_errors = 5.0
+error_half_life_secs = 4    # old failures fade, so a recovered backend wins traffic back
+
+[breaker]
+failure_threshold = 3
+open_ms = 6000          # 6 s cool-down, short enough to watch recovery live
+half_open_max_calls = 1
+success_threshold = 2
+
+[retry]
+max_attempts = 2
+base_delay_ms = 100
+max_delay_ms = 400
+
+[budget]
+daily_usd = 0.5
+on_exceeded = "downgrade"
+downgrade_tiers = ["local"]
+per_tenant_daily_usd = 0.05
+
+[cache]
+enabled = true
+ttl_secs = 300
+max_entries = 1000
+
+[policy]
+extract = ["economy", "standard", "local"]
+summarize = ["economy", "local"]
+code = ["premium", "standard"]
+default = ["standard", "economy", "local"]
+
+[[backends]]
+name = "premium"
+kind = "mock"
+model = "mock-sonnet"
+tier = "premium"
+input_usd_per_mtok = 3.0
+output_usd_per_mtok = 15.0
+expected_latency_ms = 900
+mock = { latency_ms = 700, jitter_ms = 300 }
+
+[[backends]]
+name = "standard"
+kind = "mock"
+model = "mock-gpt-mini"
+tier = "standard"
+input_usd_per_mtok = 0.25
+output_usd_per_mtok = 2.0
+expected_latency_ms = 450
+mock = { latency_ms = 350, jitter_ms = 200 }
+
+[[backends]]
+name = "economy"
+kind = "mock"
+model = "mock-gpt-oss-20b"
+tier = "economy"
+input_usd_per_mtok = 0.17
+output_usd_per_mtok = 0.36
+expected_latency_ms = 150
+mock = { latency_ms = 100, jitter_ms = 80 }
+
+[[backends]]
+name = "local"
+kind = "mock"
+model = "mock-llama3.2"
+tier = "local"
+expected_latency_ms = 1200
+mock = { latency_ms = 900, jitter_ms = 500 }

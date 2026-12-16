@@ -66,6 +66,7 @@ mod tests {
             w_cost: 1000.0,
             w_latency: 0.001,
             w_errors: 5.0,
+            error_half_life_secs: 0,
         }
     }
 

@@ -100,6 +100,34 @@ impl BackendStats {
     }
 }
 
+impl BackendStats {
+    /// Error rate where each sample's weight halves every `half_life_ms`,
+    /// smoothed with one pseudo-success: `Σ w·failed / (Σ w + 1)`.
+    ///
+    /// The plain window rate has a blind spot: once a backend's error rate
+    /// pushes it down the ranking, it gets no traffic, so the rate never
+    /// changes and the backend can stay shut out long after it recovered.
+    /// Here old failures fade as time passes, so an idle backend drifts back
+    /// up the ranking and gets traffic that measures it again. Recent
+    /// samples still dominate, so a backend that is failing *now* stays
+    /// penalised.
+    pub fn decayed_error_rate(&self, now_ms: u64, half_life_ms: u64) -> f64 {
+        if half_life_ms == 0 {
+            return self.summary().error_rate;
+        }
+        let (mut fail, mut total) = (0.0, 0.0);
+        for s in &self.window {
+            let age = now_ms.saturating_sub(s.ts_ms) as f64;
+            let w = 0.5f64.powf(age / half_life_ms as f64);
+            total += w;
+            if !s.ok {
+                fail += w;
+            }
+        }
+        fail / (total + 1.0)
+    }
+}
+
 /// Nearest-rank percentile over already-sorted values.
 pub fn percentile(sorted: &[f64], p: f64) -> Option<f64> {
     if sorted.is_empty() {
@@ -167,5 +195,20 @@ mod tests {
         let sum = BackendStats::new(10).summary();
         assert_eq!(sum.p95_ms, None);
         assert_eq!(sum.error_rate, 0.0);
+    }
+
+    #[test]
+    fn decayed_error_rate_fades_when_idle() {
+        let mut st = BackendStats::new(10);
+        for _ in 0..3 {
+            st.record(s(10.0, false));
+        }
+        let fresh = st.decayed_error_rate(0, 1_000);
+        assert!((fresh - 0.75).abs() < 1e-9, "{fresh}");
+        // Three half-lives later, with no new traffic, the penalty has faded.
+        let later = st.decayed_error_rate(3_000, 1_000);
+        assert!(later < 0.3, "{later}");
+        // Half-life 0 keeps the plain window rate.
+        assert_eq!(st.decayed_error_rate(3_000, 0), 1.0);
     }
 }

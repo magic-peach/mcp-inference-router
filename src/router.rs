@@ -14,9 +14,11 @@ use crate::breaker::{CircuitBreaker, CircuitState};
 use crate::budget::Budget;
 use crate::cache::{CachedCompletion, PromptCache};
 use crate::config::{BackendConfig, OverBudget, RouterConfig};
+use crate::events::{EventBus, Exclusion, RankedCandidate, RouteEvent};
 use crate::metrics::{BackendStats, Sample, StatsSummary, Totals};
 use crate::scoring::{self, Limits, Rejection, ScoreInputs};
 use crate::store::{Store, StoreWriter};
+use crate::structured;
 use crate::telemetry::Telemetry;
 
 pub fn now_ms() -> u64 {
@@ -33,6 +35,10 @@ pub struct RouteRequest {
     pub max_cost_usd: Option<f64>,
     pub max_latency_ms: Option<u64>,
     pub max_tokens: Option<u32>,
+    /// Who the spend is attributed to (a candidate, a job, a customer).
+    pub tenant: Option<String>,
+    /// JSON Schema the reply must satisfy. Invalid replies fail over.
+    pub response_schema: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
@@ -43,11 +49,20 @@ pub struct Attempt {
     pub latency_ms: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// "transport" or "invalid_output" when `ok` is false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct RouteOutcome {
+    pub request_id: u64,
     pub response: String,
+    /// The validated JSON reply, when a `response_schema` was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parsed: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
     pub backend: String,
     pub model: String,
     pub tier: String,
@@ -72,6 +87,14 @@ pub enum RouteError {
     BudgetExceeded { spent: f64, cap: f64 },
     #[error("all candidate backends failed ({} attempts): {}", .attempts.len(), summarize(.attempts))]
     AllFailed { attempts: Vec<Attempt> },
+    #[error("{0}")]
+    InvalidSchema(String),
+    #[error("tenant {tenant:?} daily budget exhausted: spent ${spent:.4} of ${cap:.4}")]
+    TenantBudgetExceeded {
+        tenant: String,
+        spent: f64,
+        cap: f64,
+    },
 }
 
 fn summarize(attempts: &[Attempt]) -> String {
@@ -128,6 +151,77 @@ pub struct MetricsReport {
     pub cache_hits: u64,
     pub failovers: u64,
     pub cache_entries: usize,
+    /// Replies rejected by a response_schema (this process).
+    pub invalid_outputs: u64,
+}
+
+/// What a route *would* do, without calling anything.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct Explanation {
+    pub task_type: Option<String>,
+    /// Tiers the task_type policy allows (`None` = all).
+    pub allowed_tiers: Option<Vec<String>>,
+    pub cache_hit: bool,
+    /// The order backends would be tried in, best first.
+    pub ranked: Vec<RankedCandidate>,
+    /// Every backend left out, with the reason.
+    pub excluded: Vec<Exclusion>,
+    /// Set when the request would be rejected outright.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct TenantUsage {
+    pub tenant: String,
+    pub requests: u64,
+    pub cache_hits: u64,
+    pub failovers: u64,
+    pub spend_usd: f64,
+    pub spend_today_usd: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily_budget_usd: Option<f64>,
+    /// Mean cost of the requests that reached a backend or the cache.
+    pub avg_cost_usd: f64,
+}
+
+struct TenantState {
+    requests: u64,
+    cache_hits: u64,
+    failovers: u64,
+    spend_usd: f64,
+    today: Budget,
+}
+
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct BatchItemResult {
+    pub index: usize,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<RouteOutcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct BatchReport {
+    pub results: Vec<BatchItemResult>,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub cache_hits: usize,
+    pub failovers: u32,
+    pub total_cost_usd: f64,
+    pub elapsed_ms: f64,
+    /// Requests served per backend.
+    pub by_backend: std::collections::BTreeMap<String, usize>,
+}
+
+/// Candidates in try order, plus where budget fallbacks start and why the
+/// rest were left out.
+struct Selection {
+    ranked: Vec<(usize, f64)>,
+    fallback_start: usize,
+    excluded: Vec<String>,
 }
 
 struct Slot {
@@ -147,6 +241,10 @@ pub struct Router {
     routed: AtomicU64,
     cache_hits: AtomicU64,
     failovers: AtomicU64,
+    invalid_outputs: AtomicU64,
+    next_id: AtomicU64,
+    events: EventBus,
+    tenants: DashMap<String, TenantState>,
 }
 
 /// Prompt size used for the reference score in `list_backends`.
@@ -228,11 +326,20 @@ impl Router {
             routed: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
             failovers: AtomicU64::new(0),
+            invalid_outputs: AtomicU64::new(0),
+            next_id: AtomicU64::new(1),
+            events: EventBus::new(),
+            tenants: DashMap::new(),
         })
     }
 
     pub fn config(&self) -> &RouterConfig {
         &self.cfg
+    }
+
+    /// Live routing events, for the console.
+    pub fn events(&self) -> &EventBus {
+        &self.events
     }
 
     /// Waits for queued SQLite writes (used by tests and on shutdown).
@@ -242,23 +349,68 @@ impl Router {
 
     #[tracing::instrument(skip_all, fields(task_type = req.task_type.as_deref().unwrap_or("-")))]
     pub async fn route(&self, req: RouteRequest) -> Result<RouteOutcome, RouteError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let result = self.route_inner(id, req).await;
+        if let Err(e) = &result {
+            self.events.publish(RouteEvent::Failed {
+                id,
+                ts_ms: now_ms(),
+                error: e.to_string(),
+            });
+        }
+        result
+    }
+
+    async fn route_inner(&self, id: u64, req: RouteRequest) -> Result<RouteOutcome, RouteError> {
         let started = Instant::now();
         let now = now_ms();
         self.routed.fetch_add(1, Ordering::Relaxed);
         let max_tokens = req.max_tokens.unwrap_or(self.cfg.server.default_max_tokens);
         let task_type = req.task_type.as_deref();
+        if let Some(schema) = &req.response_schema {
+            structured::check_schema(schema).map_err(RouteError::InvalidSchema)?;
+        }
+        self.events.publish(RouteEvent::Started {
+            id,
+            ts_ms: now,
+            task_type: req.task_type.clone(),
+            tenant: req.tenant.clone(),
+            structured: req.response_schema.is_some(),
+            prompt_preview: req.prompt.chars().take(120).collect(),
+        });
+        if let Some(t) = &req.tenant {
+            self.check_tenant_budget(t, now)?;
+        }
 
-        let key = PromptCache::key(task_type, max_tokens, &req.prompt);
+        let key = PromptCache::key_with_schema(
+            task_type,
+            max_tokens,
+            &req.prompt,
+            req.response_schema.as_ref(),
+        );
         if let Some(hit) = self.cache.get(&key, now) {
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
             self.telemetry.cache_hit();
+            self.tenant_record(req.tenant.as_deref(), 0.0, true, 0, now);
+            self.events.publish(RouteEvent::CacheHit {
+                id,
+                ts_ms: now,
+                backend: hit.backend.clone(),
+            });
+            let parsed = req
+                .response_schema
+                .as_ref()
+                .and_then(|s| structured::parse_reply(s, &hit.text).ok());
             let (model, tier) = self
                 .slot(&hit.backend)
                 .map(|s| (s.backend.model().to_string(), s.backend.tier().to_string()))
                 .unwrap_or_default();
             info!(backend = %hit.backend, "cache hit");
             return Ok(RouteOutcome {
+                request_id: id,
                 response: hit.text,
+                parsed,
+                tenant: req.tenant.clone(),
                 backend: hit.backend,
                 model,
                 tier,
@@ -274,17 +426,27 @@ impl Router {
         }
 
         // Candidates at or after `fallback_start` are budget downgrades.
-        let (ranked, fallback_start) = self.select(&req, max_tokens, now)?;
+        let Selection {
+            ranked,
+            fallback_start,
+            excluded,
+        } = self.select(&req, max_tokens, now)?;
         debug!(candidates = ?ranked.iter().map(|(i, s)| (self.slots[*i].backend.name(), *s)).collect::<Vec<_>>(), "ranked");
+        self.events.publish(RouteEvent::Ranked {
+            id,
+            ts_ms: now,
+            candidates: self.describe_ranking(&req, max_tokens, &ranked, fallback_start),
+            excluded: to_exclusions(&excluded),
+        });
 
         let mut attempts = Vec::new();
         for (pos, &(idx, score)) in ranked.iter().enumerate() {
             let slot = &self.slots[idx];
             match self
-                .try_backend(slot, &req, max_tokens, &mut attempts)
+                .try_backend(id, slot, &req, max_tokens, &mut attempts)
                 .await
             {
-                Some(resp) => {
+                Some((resp, parsed)) => {
                     let failovers = pos as u32;
                     let downgraded = pos >= fallback_start;
                     if downgraded {
@@ -311,6 +473,16 @@ impl Router {
                         done,
                     );
                     let latency_ms = elapsed_ms(started);
+                    self.tenant_record(req.tenant.as_deref(), cost, false, failovers, done);
+                    self.events.publish(RouteEvent::Routed {
+                        id,
+                        ts_ms: done,
+                        backend: slot.backend.name().to_string(),
+                        cost_usd: cost,
+                        latency_ms,
+                        failovers,
+                        downgraded,
+                    });
                     info!(
                         backend = slot.backend.name(),
                         score,
@@ -321,7 +493,10 @@ impl Router {
                         "routed"
                     );
                     return Ok(RouteOutcome {
+                        request_id: id,
                         response: resp.text,
+                        parsed,
+                        tenant: req.tenant.clone(),
                         backend: slot.backend.name().to_string(),
                         model: slot.backend.model().to_string(),
                         tier: slot.backend.tier().to_string(),
@@ -346,7 +521,231 @@ impl Router {
             }
         }
         warn!(attempts = attempts.len(), "all candidates failed");
+        if let Some(t) = &req.tenant {
+            self.tenant_record(Some(t), 0.0, false, 0, now_ms());
+        }
         Err(RouteError::AllFailed { attempts })
+    }
+
+    /// Dry run: the order backends would be tried in and why each excluded
+    /// one was left out. Calls no backend and changes no state.
+    pub fn explain(&self, req: &RouteRequest) -> Explanation {
+        let now = now_ms();
+        let max_tokens = req.max_tokens.unwrap_or(self.cfg.server.default_max_tokens);
+        let key = PromptCache::key_with_schema(
+            req.task_type.as_deref(),
+            max_tokens,
+            &req.prompt,
+            req.response_schema.as_ref(),
+        );
+        let base = Explanation {
+            task_type: req.task_type.clone(),
+            allowed_tiers: self
+                .cfg
+                .allowed_tiers(req.task_type.as_deref())
+                .map(<[String]>::to_vec),
+            cache_hit: self.cache.peek(&key, now),
+            ranked: vec![],
+            excluded: vec![],
+            error: None,
+        };
+        match self.select_quiet(req, max_tokens, now) {
+            Ok(sel) => Explanation {
+                ranked: self.describe_ranking(req, max_tokens, &sel.ranked, sel.fallback_start),
+                excluded: to_exclusions(&sel.excluded),
+                ..base
+            },
+            Err((e, reasons)) => Explanation {
+                excluded: to_exclusions(&reasons),
+                error: Some(e.to_string()),
+                ..base
+            },
+        }
+    }
+
+    /// Routes many requests with bounded concurrency. Results keep input
+    /// order; one failure does not stop the batch.
+    pub async fn route_batch(&self, reqs: Vec<RouteRequest>, concurrency: usize) -> BatchReport {
+        use futures::StreamExt;
+        let started = Instant::now();
+        let results: Vec<BatchItemResult> = futures::stream::iter(reqs.into_iter().enumerate())
+            .map(|(index, r)| async move {
+                match self.route(r).await {
+                    Ok(o) => BatchItemResult {
+                        index,
+                        ok: true,
+                        outcome: Some(o),
+                        error: None,
+                    },
+                    Err(e) => BatchItemResult {
+                        index,
+                        ok: false,
+                        outcome: None,
+                        error: Some(e.to_string()),
+                    },
+                }
+            })
+            .buffered(concurrency.clamp(1, 32))
+            .collect()
+            .await;
+        let mut by_backend = std::collections::BTreeMap::new();
+        let (mut cost, mut hits, mut fo) = (0.0, 0, 0);
+        for o in results.iter().filter_map(|r| r.outcome.as_ref()) {
+            *by_backend.entry(o.backend.clone()).or_insert(0) += 1;
+            cost += o.cost_usd;
+            hits += usize::from(o.cached);
+            fo += o.failovers;
+        }
+        let succeeded = results.iter().filter(|r| r.ok).count();
+        BatchReport {
+            failed: results.len() - succeeded,
+            succeeded,
+            cache_hits: hits,
+            failovers: fo,
+            total_cost_usd: cost,
+            elapsed_ms: elapsed_ms(started),
+            by_backend,
+            results,
+        }
+    }
+
+    pub fn tenants(&self) -> Vec<TenantUsage> {
+        let now = now_ms();
+        let mut out: Vec<TenantUsage> = self
+            .tenants
+            .iter()
+            .map(|e| {
+                let t = e.value();
+                let served = t.requests.max(1) as f64;
+                TenantUsage {
+                    tenant: e.key().clone(),
+                    requests: t.requests,
+                    cache_hits: t.cache_hits,
+                    failovers: t.failovers,
+                    spend_usd: t.spend_usd,
+                    spend_today_usd: t.today.spent_today(now),
+                    daily_budget_usd: t.today.cap(),
+                    avg_cost_usd: t.spend_usd / served,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| b.spend_usd.total_cmp(&a.spend_usd));
+        out
+    }
+
+    /// Changes a mock backend's behaviour at runtime (console chaos controls).
+    pub fn set_chaos(&self, backend: &str, mode: &str) -> Result<(), String> {
+        let behavior = crate::backend::mock::MockBehavior::parse(mode).ok_or_else(|| {
+            format!("unknown mode {mode:?}: use normal, down, reject, slow or garbage")
+        })?;
+        let slot = self
+            .slot(backend)
+            .ok_or_else(|| format!("unknown backend {backend:?}"))?;
+        let mock = slot
+            .backend
+            .as_mock()
+            .ok_or_else(|| format!("{backend} is not a mock backend; chaos only works on mocks"))?;
+        mock.set_behavior(behavior);
+        warn!(backend, mode, "chaos mode set");
+        self.events.publish(RouteEvent::Chaos {
+            ts_ms: now_ms(),
+            backend: backend.to_string(),
+            mode: mode.to_string(),
+        });
+        Ok(())
+    }
+
+    /// Chaos mode of each mock backend (`None` for real backends).
+    pub fn chaos_modes(&self) -> Vec<(String, Option<&'static str>)> {
+        self.slots
+            .iter()
+            .map(|s| {
+                (
+                    s.backend.name().to_string(),
+                    s.backend.as_mock().map(|m| m.behavior().as_str()),
+                )
+            })
+            .collect()
+    }
+
+    fn check_tenant_budget(&self, tenant: &str, now: u64) -> Result<(), RouteError> {
+        let cap = self.cfg.budget.per_tenant_daily_usd;
+        if cap <= 0.0 {
+            return Ok(());
+        }
+        if let Some(t) = self.tenants.get(tenant) {
+            let spent = t.today.spent_today(now);
+            if spent >= cap {
+                return Err(RouteError::TenantBudgetExceeded {
+                    tenant: tenant.to_string(),
+                    spent,
+                    cap,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn tenant_record(
+        &self,
+        tenant: Option<&str>,
+        cost: f64,
+        cached: bool,
+        failovers: u32,
+        now: u64,
+    ) {
+        let Some(tenant) = tenant else { return };
+        let mut t = self
+            .tenants
+            .entry(tenant.to_string())
+            .or_insert_with(|| TenantState {
+                requests: 0,
+                cache_hits: 0,
+                failovers: 0,
+                spend_usd: 0.0,
+                today: Budget::new(self.cfg.budget.per_tenant_daily_usd, 0.0, now),
+            });
+        t.requests += 1;
+        t.cache_hits += u64::from(cached);
+        t.failovers += u64::from(failovers);
+        t.spend_usd += cost;
+        t.today.add(cost, now);
+    }
+
+    fn describe_ranking(
+        &self,
+        req: &RouteRequest,
+        max_tokens: u32,
+        ranked: &[(usize, f64)],
+        fallback_start: usize,
+    ) -> Vec<RankedCandidate> {
+        let est_in = estimate_tokens(&self.prompt_for(req));
+        ranked
+            .iter()
+            .enumerate()
+            .map(|(pos, &(i, score))| {
+                let slot = &self.slots[i];
+                let x = self.score_inputs(slot, est_in, max_tokens);
+                RankedCandidate {
+                    backend: slot.backend.name().to_string(),
+                    tier: slot.backend.tier().to_string(),
+                    score,
+                    est_cost_usd: x.est_cost_usd,
+                    p95_ms: x.p95_ms,
+                    error_rate: x.error_rate,
+                    budget_fallback: pos >= fallback_start,
+                }
+            })
+            .collect()
+    }
+
+    /// The prompt actually sent: the caller's prompt plus the JSON
+    /// instruction when a schema is set.
+    fn prompt_for(&self, req: &RouteRequest) -> String {
+        match &req.response_schema {
+            Some(schema) => format!("{}{}", req.prompt, structured::instruction(schema)),
+            None => req.prompt.clone(),
+        }
     }
 
     /// Filters by policy tier, breaker, hard limits and budget, then ranks.
@@ -357,12 +756,37 @@ impl Router {
         req: &RouteRequest,
         max_tokens: u32,
         now: u64,
-    ) -> Result<(Vec<(usize, f64)>, usize), RouteError> {
+    ) -> Result<Selection, RouteError> {
+        match self.select_quiet(req, max_tokens, now) {
+            Ok(sel) => {
+                if sel.fallback_start == 0 && !sel.ranked.is_empty() {
+                    info!("budget cap reached, downgrading");
+                }
+                Ok(sel)
+            }
+            Err((e, _)) => {
+                if matches!(e, RouteError::BudgetExceeded { .. }) {
+                    self.telemetry.budget_rejected();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Selection without side effects, so `explain` can share it. On error
+    /// it also returns the exclusion reasons gathered so far.
+    #[allow(clippy::type_complexity)]
+    fn select_quiet(
+        &self,
+        req: &RouteRequest,
+        max_tokens: u32,
+        now: u64,
+    ) -> Result<Selection, (RouteError, Vec<String>)> {
         let limits = Limits {
             max_cost_usd: req.max_cost_usd,
             max_latency_ms: req.max_latency_ms.map(|v| v as f64),
         };
-        let est_in = estimate_tokens(&req.prompt);
+        let est_in = estimate_tokens(&self.prompt_for(req));
         let allowed = self.cfg.allowed_tiers(req.task_type.as_deref());
         let mut reasons = Vec::new();
 
@@ -405,7 +829,12 @@ impl Router {
 
         let candidates = eligible(allowed, &mut reasons);
         if candidates.is_empty() {
-            return Err(RouteError::NoCandidates { reasons });
+            return Err((
+                RouteError::NoCandidates {
+                    reasons: reasons.clone(),
+                },
+                reasons,
+            ));
         }
 
         let affordable: Vec<_> = candidates
@@ -436,12 +865,21 @@ impl Router {
             } else {
                 vec![]
             };
-            if cheaper.is_empty() {
-                self.telemetry.budget_rejected();
-                return Err(RouteError::BudgetExceeded { spent, cap });
+            for (i, x) in &candidates {
+                reasons.push(format!(
+                    "{}: est ${:.6} exceeds today's remaining budget",
+                    self.slots[*i].backend.name(),
+                    x.est_cost_usd
+                ));
             }
-            info!(spent, cap, "budget cap reached, downgrading");
-            return Ok((rank(&cheaper), 0));
+            if cheaper.is_empty() {
+                return Err((RouteError::BudgetExceeded { spent, cap }, reasons));
+            }
+            return Ok(Selection {
+                ranked: rank(&cheaper),
+                fallback_start: 0,
+                excluded: reasons,
+            });
         }
 
         let mut ranked = rank(&affordable);
@@ -456,7 +894,20 @@ impl Router {
                 .collect();
             ranked.extend(rank(&extra));
         }
-        Ok((ranked, fallback_start))
+        for (i, x) in &candidates {
+            if !ranked.iter().any(|(r, _)| r == i) {
+                reasons.push(format!(
+                    "{}: est ${:.6} exceeds today's remaining budget",
+                    self.slots[*i].backend.name(),
+                    x.est_cost_usd
+                ));
+            }
+        }
+        Ok(Selection {
+            ranked,
+            fallback_start,
+            excluded: reasons,
+        })
     }
 
     fn score_inputs(&self, slot: &Slot, est_in: u32, max_tokens: u32) -> ScoreInputs {
@@ -470,10 +921,19 @@ impl Router {
                 p95_ms: None,
                 error_rate: 0.0,
             });
+        let half_life_ms = self.cfg.scoring.error_half_life_secs * 1_000;
+        let error_rate = if half_life_ms > 0 {
+            self.stats
+                .get(slot.backend.name())
+                .map(|s| s.decayed_error_rate(now_ms(), half_life_ms))
+                .unwrap_or(0.0)
+        } else {
+            summary.error_rate
+        };
         ScoreInputs {
             est_cost_usd: slot.backend.cost_usd(est_in, max_tokens),
             p95_ms: summary.p95_ms.unwrap_or(slot.cfg.expected_latency_ms),
-            error_rate: summary.error_rate,
+            error_rate,
         }
     }
 
@@ -481,20 +941,22 @@ impl Router {
     /// when the router should fall back to the next candidate.
     async fn try_backend(
         &self,
+        id: u64,
         slot: &Slot,
         req: &RouteRequest,
         max_tokens: u32,
         attempts: &mut Vec<Attempt>,
-    ) -> Option<backend::CompletionResponse> {
+    ) -> Option<(backend::CompletionResponse, Option<serde_json::Value>)> {
         let name = slot.backend.name();
         let mut timeout = Duration::from_millis(slot.cfg.timeout_ms);
         if let Some(max) = req.max_latency_ms {
             timeout = timeout.min(Duration::from_millis(max));
         }
         let call = CompletionRequest {
-            prompt: req.prompt.clone(),
+            prompt: self.prompt_for(req),
             max_tokens,
             timeout,
+            response_schema: req.response_schema.clone(),
         };
 
         for attempt in 1..=self.cfg.retry.max_attempts {
@@ -521,29 +983,64 @@ impl Router {
                 ))),
             };
             let latency_ms = elapsed_ms(t0);
+            // A reply that breaks the schema is a failure for this backend,
+            // but not one the breaker should see: the backend is reachable.
+            let (result, invalid) = match (result, &req.response_schema) {
+                (Ok(resp), Some(schema)) => match structured::parse_reply(schema, &resp.text) {
+                    Ok(v) => (Ok((resp, Some(v))), None),
+                    Err(why) => (
+                        Err(BackendError::Permanent(format!("invalid output: {why}"))),
+                        Some(resp),
+                    ),
+                },
+                (Ok(resp), None) => (Ok((resp, None)), None),
+                (Err(e), _) => (Err(e), None),
+            };
             let ok = result.is_ok();
-            let (inp, out) = result
-                .as_ref()
-                .map(|r| (r.input_tokens, r.output_tokens))
-                .unwrap_or((0, 0));
-            let cost = if ok {
+            // Invalid output was still generated, so it still costs money.
+            let (inp, out) = match (&result, &invalid) {
+                (Ok((r, _)), _) | (Err(_), Some(r)) => (r.input_tokens, r.output_tokens),
+                _ => (0, 0),
+            };
+            let cost = if ok || invalid.is_some() {
                 slot.backend.cost_usd(inp, out)
             } else {
                 0.0
             };
-            self.record(name, latency_ms, ok, inp, out, cost).await;
+            if invalid.is_some() {
+                self.invalid_outputs.fetch_add(1, Ordering::Relaxed);
+                self.budget.add(cost, now_ms());
+                self.tenant_spend_only(req.tenant.as_deref(), cost);
+            }
+            self.record(name, latency_ms, ok, inp, out, cost, invalid.is_none())
+                .await;
             self.telemetry.observe(name, latency_ms, ok, inp, out, cost);
+            self.events.publish(RouteEvent::Attempt {
+                id,
+                ts_ms: now_ms(),
+                backend: name.to_string(),
+                attempt,
+                ok,
+                latency_ms,
+                failure: (!ok).then_some(if invalid.is_some() {
+                    "invalid_output"
+                } else {
+                    "transport"
+                }),
+                error: result.as_ref().err().map(ToString::to_string),
+            });
 
             match result {
-                Ok(resp) => {
+                Ok(pair) => {
                     attempts.push(Attempt {
                         backend: name.to_string(),
                         attempt,
                         ok: true,
                         latency_ms,
                         error: None,
+                        failure: None,
                     });
-                    return Some(resp);
+                    return Some(pair);
                 }
                 Err(e) => {
                     warn!(backend = name, attempt, error = %e, "backend call failed");
@@ -554,6 +1051,14 @@ impl Router {
                         ok: false,
                         latency_ms,
                         error: Some(e.to_string()),
+                        failure: Some(
+                            if invalid.is_some() {
+                                "invalid_output"
+                            } else {
+                                "transport"
+                            }
+                            .into(),
+                        ),
                     });
                     if !transient || attempt == self.cfg.retry.max_attempts {
                         return None;
@@ -578,7 +1083,24 @@ impl Router {
         Duration::from_millis(half + (rand::random::<f64>() * (exp - half) as f64) as u64)
     }
 
-    async fn record(&self, name: &str, latency_ms: f64, ok: bool, inp: u32, out: u32, cost: f64) {
+    fn tenant_spend_only(&self, tenant: Option<&str>, cost: f64) {
+        if let Some(mut t) = tenant.and_then(|t| self.tenants.get_mut(t)) {
+            t.spend_usd += cost;
+            t.today.add(cost, now_ms());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record(
+        &self,
+        name: &str,
+        latency_ms: f64,
+        ok: bool,
+        inp: u32,
+        out: u32,
+        cost: f64,
+        breaker: bool,
+    ) {
         let now = now_ms();
         let sample = Sample {
             ts_ms: now,
@@ -591,19 +1113,28 @@ impl Router {
         if let Some(mut st) = self.stats.get_mut(name) {
             st.record(sample);
         }
-        let change = self.breakers.get_mut(name).map(|mut b| {
-            let before = b.snapshot();
-            let transition = if ok {
-                b.on_success()
-            } else {
-                b.on_failure(now)
-            };
-            let after = b.snapshot();
-            (before != after, transition, after)
-        });
+        let change = self
+            .breakers
+            .get_mut(name)
+            .filter(|_| breaker)
+            .map(|mut b| {
+                let before = b.snapshot();
+                let transition = if ok {
+                    b.on_success()
+                } else {
+                    b.on_failure(now)
+                };
+                let after = b.snapshot();
+                (before != after, transition, after)
+            });
         self.writer.sample(name, sample).await;
         if let Some((changed, transition, snap)) = change {
             if let Some(state) = transition {
+                self.events.publish(RouteEvent::Breaker {
+                    ts_ms: now,
+                    backend: name.to_string(),
+                    state: state.as_str(),
+                });
                 info!(
                     backend = name,
                     state = state.as_str(),
@@ -671,12 +1202,29 @@ impl Router {
             cache_hits: self.cache_hits.load(Ordering::Relaxed),
             failovers: self.failovers.load(Ordering::Relaxed),
             cache_entries: self.cache.len(),
+            invalid_outputs: self.invalid_outputs.load(Ordering::Relaxed),
         }
     }
 
     fn slot(&self, name: &str) -> Option<&Slot> {
         self.slots.iter().find(|s| s.backend.name() == name)
     }
+}
+
+fn to_exclusions(reasons: &[String]) -> Vec<Exclusion> {
+    reasons
+        .iter()
+        .map(|r| match r.split_once(": ") {
+            Some((b, why)) => Exclusion {
+                backend: b.to_string(),
+                reason: why.to_string(),
+            },
+            None => Exclusion {
+                backend: String::new(),
+                reason: r.clone(),
+            },
+        })
+        .collect()
 }
 
 fn elapsed_ms(t: Instant) -> f64 {

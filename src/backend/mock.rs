@@ -18,6 +18,33 @@ pub enum MockBehavior {
     Down,
     /// Always fail with a permanent error.
     Reject,
+    /// Succeed, but ten times slower than configured.
+    Slow,
+    /// Succeed with a malformed reply (breaks structured output).
+    Garbage,
+}
+
+impl MockBehavior {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "normal" => Self::Normal,
+            "down" => Self::Down,
+            "reject" => Self::Reject,
+            "slow" => Self::Slow,
+            "garbage" => Self::Garbage,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Down => "down",
+            Self::Reject => "reject",
+            Self::Slow => "slow",
+            Self::Garbage => "garbage",
+        }
+    }
 }
 
 pub struct MockBackend {
@@ -76,6 +103,10 @@ impl MockBackend {
         *self.outage.lock().unwrap() = Some((from, to));
     }
 
+    pub fn behavior(&self) -> MockBehavior {
+        *self.behavior.lock().unwrap()
+    }
+
     pub fn calls(&self) -> u64 {
         self.calls.load(Ordering::Relaxed)
     }
@@ -96,6 +127,10 @@ impl Backend for MockBackend {
         self.meta.pricing
     }
 
+    fn as_mock(&self) -> Option<&MockBackend> {
+        Some(self)
+    }
+
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, BackendError> {
         let n = self.calls.fetch_add(1, Ordering::Relaxed);
         let behavior = *self.behavior.lock().unwrap();
@@ -110,7 +145,10 @@ impl Backend for MockBackend {
         } else {
             0
         };
-        let latency = Duration::from_millis(self.cfg.latency_ms + jitter);
+        let mut latency = Duration::from_millis(self.cfg.latency_ms + jitter);
+        if behavior == MockBehavior::Slow {
+            latency *= 10;
+        }
         if latency > req.timeout {
             tokio::time::sleep(req.timeout).await;
             return Err(BackendError::Transient(format!(
@@ -130,7 +168,14 @@ impl Backend for MockBackend {
                     self.meta.name
                 )));
             }
-            MockBehavior::Normal => {}
+            MockBehavior::Garbage => {
+                return Ok(CompletionResponse {
+                    text: "Sure! Here's what I found: {\"title\": \"Software Engineer\", stipend: up to".into(),
+                    input_tokens: estimate_tokens(&req.prompt),
+                    output_tokens: req.max_tokens.min(24),
+                });
+            }
+            MockBehavior::Normal | MockBehavior::Slow => {}
         }
         if in_outage || rand::random::<f64>() < self.cfg.failure_rate {
             return Err(BackendError::Transient(format!(
@@ -140,8 +185,12 @@ impl Backend for MockBackend {
         }
 
         let output_tokens = req.max_tokens.min(64);
+        let text = match &req.response_schema {
+            Some(schema) => crate::structured::synthesize(schema).to_string(),
+            None => format!("[{}] echo: {}", self.meta.name, req.prompt),
+        };
         Ok(CompletionResponse {
-            text: format!("[{}] echo: {}", self.meta.name, req.prompt),
+            text,
             input_tokens: estimate_tokens(&req.prompt),
             output_tokens,
         })
@@ -157,6 +206,7 @@ mod tests {
             prompt: "hello".into(),
             max_tokens: 16,
             timeout: Duration::from_secs(1),
+            response_schema: None,
         }
     }
 

@@ -318,3 +318,146 @@ async fn budget_pressure_keeps_downgrade_tiers_as_fallback() {
     assert_eq!(out.failovers, 1);
     assert_eq!(steady.calls(), 0);
 }
+
+// ---- structured output, explain, tenants, batch, chaos ----
+
+fn job_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "required": ["title", "employment_type", "stipend_inr_month"],
+        "properties": {
+            "title": {"type": "string"},
+            "employment_type": {"enum": ["internship", "full_time"]},
+            "stipend_inr_month": {"type": "integer", "minimum": 0}
+        }
+    })
+}
+
+#[tokio::test]
+async fn invalid_structured_output_fails_over_without_tripping_the_breaker() {
+    let f = fixture().await;
+    f.cheap.set_behavior(MockBehavior::Garbage);
+    let out = f
+        .router
+        .route(RouteRequest {
+            response_schema: Some(job_schema()),
+            ..req("extract the job")
+        })
+        .await
+        .unwrap();
+    assert_eq!(out.backend, "steady");
+    assert_eq!(out.failovers, 1);
+    assert_eq!(out.attempts[0].failure.as_deref(), Some("invalid_output"));
+    // Bad output is not retried on the same backend.
+    assert_eq!(f.cheap.calls(), 1);
+    let parsed = out.parsed.expect("validated JSON");
+    assert_eq!(parsed["employment_type"], "internship");
+    // The backend is reachable, so its breaker stays closed...
+    let cheap = f
+        .router
+        .list_backends()
+        .into_iter()
+        .find(|b| b.name == "cheap")
+        .unwrap();
+    assert_eq!(cheap.circuit_state, CircuitState::Closed);
+    // ...but the bad reply counts against its error rate.
+    assert!(cheap.score_inputs.error_rate > 0.0);
+    assert_eq!(f.router.get_metrics().invalid_outputs, 1);
+}
+
+#[tokio::test]
+async fn an_invalid_schema_is_rejected_up_front() {
+    let f = fixture().await;
+    let err = f
+        .router
+        .route(RouteRequest {
+            response_schema: Some(serde_json::json!({"type": 12})),
+            ..req("x")
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RouteError::InvalidSchema(_)), "{err}");
+    assert_eq!(f.cheap.calls() + f.steady.calls(), 0);
+}
+
+#[tokio::test]
+async fn explain_ranks_and_gives_a_reason_for_every_exclusion() {
+    let f = fixture().await;
+    let ex = f.router.explain(&free_only("x"));
+    assert_eq!(ex.ranked.len(), 1);
+    assert_eq!(ex.ranked[0].backend, "cheap");
+    assert_eq!(ex.excluded.len(), 1);
+    assert_eq!(ex.excluded[0].backend, "steady");
+    assert!(
+        ex.excluded[0].reason.contains("max_cost"),
+        "{:?}",
+        ex.excluded
+    );
+    // A dry run calls nothing.
+    assert_eq!(f.cheap.calls() + f.steady.calls(), 0);
+}
+
+#[tokio::test]
+async fn spend_is_attributed_per_tenant_and_capped() {
+    let cfg = format!(
+        "[budget]\ndaily_usd = 0\non_exceeded = \"reject\"\nper_tenant_daily_usd = 0.0001\n{CONFIG}"
+    );
+    let f = fixture_with(&cfg, Store::open(":memory:").await.unwrap()).await;
+    f.cheap.set_behavior(MockBehavior::Down);
+    // `steady` costs ~$0.001 a call, over the $0.0001 tenant cap.
+    let r = |t: &str| RouteRequest {
+        tenant: Some(t.into()),
+        ..req("hello")
+    };
+    f.router.route(r("candidate-1")).await.unwrap();
+    let err = f.router.route(r("candidate-1")).await.unwrap_err();
+    assert!(
+        matches!(err, RouteError::TenantBudgetExceeded { .. }),
+        "{err}"
+    );
+    // Another tenant is unaffected.
+    f.router.route(r("candidate-2")).await.unwrap();
+    let usage = f.router.tenants();
+    assert_eq!(usage.len(), 2);
+    assert!(usage.iter().all(|t| t.spend_usd > 0.0 && t.requests == 1));
+}
+
+#[tokio::test]
+async fn batch_keeps_order_and_survives_failures() {
+    let f = fixture().await;
+    let reqs: Vec<RouteRequest> = (0..6)
+        .map(|i| RouteRequest {
+            max_cost_usd: Some(if i == 3 { -1.0 } else { 1.0 }),
+            ..req(&format!("posting {i}"))
+        })
+        .collect();
+    let report = f.router.route_batch(reqs, 3).await;
+    assert_eq!(report.results.len(), 6);
+    assert!(report.results.iter().enumerate().all(|(i, r)| r.index == i));
+    assert_eq!(report.succeeded, 5);
+    assert_eq!(report.failed, 1);
+    assert!(!report.results[3].ok);
+}
+
+#[tokio::test]
+async fn chaos_changes_mock_behaviour_and_emits_events() {
+    let f = fixture().await;
+    let mut rx = f.router.events().subscribe();
+    f.router.set_chaos("cheap", "down").unwrap();
+    assert!(f.router.set_chaos("cheap", "melt").is_err());
+    assert!(f.router.set_chaos("nope", "down").is_err());
+    let out = f.router.route(req("hi")).await.unwrap();
+    assert_eq!(out.backend, "steady");
+    let mut kinds = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        kinds.push(
+            serde_json::to_value(&ev).unwrap()["type"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    for k in ["chaos", "started", "ranked", "attempt", "routed"] {
+        assert!(kinds.iter().any(|x| x == k), "missing {k} in {kinds:?}");
+    }
+}

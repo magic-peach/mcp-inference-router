@@ -79,6 +79,11 @@ pub struct ScoringConfig {
     pub w_cost: f64,
     pub w_latency: f64,
     pub w_errors: f64,
+    /// When > 0, a failure's weight in the error rate halves every this many
+    /// seconds, so a backend that lost its traffic to errors earns it back
+    /// over time. 0 uses the plain window error rate.
+    #[serde(default)]
+    pub error_half_life_secs: u64,
 }
 
 impl Default for ScoringConfig {
@@ -88,6 +93,7 @@ impl Default for ScoringConfig {
             w_cost: 1000.0,
             w_latency: 0.001,
             w_errors: 5.0,
+            error_half_life_secs: 0,
         }
     }
 }
@@ -151,6 +157,10 @@ pub struct BudgetConfig {
     /// Tiers still allowed once the cap would be exceeded (downgrade mode).
     #[serde(default)]
     pub downgrade_tiers: Vec<String>,
+    /// Daily (UTC) cap per tenant in USD, e.g. per candidate or per job
+    /// run. 0 disables it. Tracked in memory for this process.
+    #[serde(default)]
+    pub per_tenant_daily_usd: f64,
 }
 
 impl Default for BudgetConfig {
@@ -159,6 +169,7 @@ impl Default for BudgetConfig {
             daily_usd: 0.0,
             on_exceeded: OverBudget::Reject,
             downgrade_tiers: vec![],
+            per_tenant_daily_usd: 0.0,
         }
     }
 }

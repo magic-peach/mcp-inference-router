@@ -113,7 +113,7 @@ async fn start(dir: &tempfile::TempDir) -> Client {
 }
 
 #[tokio::test]
-async fn exposes_three_tools_and_routes_with_failover() {
+async fn exposes_all_tools_and_routes_with_failover() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = start(&dir).await;
 
@@ -125,7 +125,17 @@ async fn exposes_three_tools_and_routes_with_failover() {
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
     names.sort();
-    assert_eq!(names, ["get_metrics", "list_backends", "route_completion"]);
+    assert_eq!(
+        names,
+        [
+            "explain_route",
+            "get_metrics",
+            "list_backends",
+            "route_batch",
+            "route_completion",
+            "tenant_usage"
+        ]
+    );
 
     let r = c
         .tool(

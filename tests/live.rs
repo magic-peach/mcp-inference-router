@@ -50,6 +50,7 @@ async fn run(c: BackendConfig) {
             prompt: "Reply with exactly the word: pong".into(),
             max_tokens: 200,
             timeout: Duration::from_secs(120),
+            response_schema: None,
         })
         .await
         .unwrap_or_else(|e| panic!("{} ({}) failed: {e}", c.name, c.model));

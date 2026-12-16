@@ -1,0 +1,380 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mcp-inference-router · console</title>
+<style>
+  :root {
+    --bg: #fafaf9;
+    --panel: #ffffff;
+    --ink: #1c1917;
+    --muted: #78716c;
+    --line: #e7e5e4;
+    --soft: #f5f5f4;
+    --accent: #1c1917;
+    --ok: #15803d;
+    --ok-bg: #f0fdf4;
+    --warn: #b45309;
+    --warn-bg: #fffbeb;
+    --bad: #b91c1c;
+    --bad-bg: #fef2f2;
+    --radius: 10px;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.5 var(--sans); }
+  header { display: flex; align-items: center; gap: 16px; padding: 14px 24px; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 2; }
+  header h1 { font-size: 15px; font-weight: 600; margin: 0; }
+  header .sub { color: var(--muted); font-size: 13px; }
+  .live { margin-left: auto; display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--bad); }
+  .dot.on { background: var(--ok); }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 20px; padding: 20px 24px; max-width: 1400px; margin: 0 auto; }
+  @media (max-width: 1000px) { main { grid-template-columns: 1fr; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; margin-bottom: 20px; }
+  h2 { font-size: 13px; font-weight: 600; margin: 0 0 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 12px; }
+  .stat .v { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .stat .k { color: var(--muted); font-size: 12px; }
+  .bar { height: 6px; background: var(--soft); border-radius: 3px; overflow: hidden; margin-top: 6px; }
+  .bar > i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .3s; }
+  .backends { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
+  .card { border: 1px solid var(--line); border-radius: var(--radius); padding: 12px; transition: border-color .2s, background .2s; }
+  .card.open { border-color: var(--bad); background: var(--bad-bg); }
+  .card.half_open { border-color: var(--warn); background: var(--warn-bg); }
+  .card.flash { border-color: var(--ink); }
+  .card .top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .card .name { font-weight: 600; }
+  .card .meta { color: var(--muted); font-size: 12px; font-family: var(--mono); }
+  .card dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; margin: 10px 0; font-size: 12px; }
+  .card dt { color: var(--muted); }
+  .card dd { margin: 0; text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .pill { font-size: 11px; padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor; white-space: nowrap; }
+  .pill.closed { color: var(--ok); }
+  .pill.open { color: var(--bad); }
+  .pill.half_open { color: var(--warn); }
+  .chaos { display: flex; flex-wrap: wrap; gap: 4px; }
+  .chaos button { font-size: 11px; padding: 2px 8px; }
+  .chaos button.active { background: var(--ink); color: var(--panel); border-color: var(--ink); }
+  button { font: inherit; border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 7px; padding: 6px 12px; cursor: pointer; }
+  button:hover { border-color: var(--ink); }
+  button.primary { background: var(--ink); color: var(--panel); border-color: var(--ink); }
+  button:disabled { opacity: .5; cursor: wait; }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  textarea, input, select { width: 100%; font: inherit; border: 1px solid var(--line); border-radius: 7px; padding: 7px 9px; background: var(--panel); color: var(--ink); }
+  textarea { resize: vertical; }
+  textarea.code { font-family: var(--mono); font-size: 12px; }
+  .row { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; margin: 10px 0; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .check { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--ink); margin: 10px 0 6px; }
+  .check input { width: auto; }
+  .hint { color: var(--muted); font-size: 12px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 500; }
+  td.n { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); }
+  pre { font-family: var(--mono); font-size: 12px; background: var(--soft); border-radius: 7px; padding: 10px; margin: 8px 0 0; overflow: auto; max-height: 260px; }
+  .steps { list-style: none; padding: 0; margin: 8px 0 0; }
+  .steps li { display: flex; gap: 8px; align-items: baseline; padding: 3px 0; font-size: 13px; }
+  .steps .mono { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  .log { font-family: var(--mono); font-size: 11.5px; max-height: 640px; overflow: auto; }
+  .log div { padding: 4px 0; border-bottom: 1px dashed var(--line); display: grid; grid-template-columns: 62px 1fr; gap: 8px; }
+  .log .t { color: var(--muted); }
+  .empty { color: var(--muted); font-size: 13px; padding: 6px 0; }
+  .result-head { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; margin-bottom: 4px; }
+  .result-head b { font-weight: 600; }
+</style>
+</head>
+<body>
+<header>
+  <h1>mcp-inference-router</h1>
+  <span class="sub">live routing console</span>
+  <span class="live"><span class="dot" id="live-dot"></span><span id="live-text">connecting…</span></span>
+</header>
+
+<main>
+<div>
+  <section>
+    <h2>Today</h2>
+    <div class="stats">
+      <div class="stat"><div class="v" id="s-spend">$0</div><div class="k" id="s-budget">spend today</div><div class="bar"><i id="s-bar"></i></div></div>
+      <div class="stat"><div class="v" id="s-routed">0</div><div class="k">requests</div></div>
+      <div class="stat"><div class="v" id="s-failovers">0</div><div class="k">failovers</div></div>
+      <div class="stat"><div class="v" id="s-cache">0</div><div class="k">cache hits</div></div>
+      <div class="stat"><div class="v" id="s-invalid">0</div><div class="k">invalid outputs caught</div></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Backends</h2>
+    <div class="backends" id="backends"><div class="empty">Loading…</div></div>
+    <p class="hint" style="margin:10px 0 0">Chaos buttons only affect mock backends. <b>down</b> = transient failures (trips the breaker), <b>slow</b> = 10× latency, <b>garbage</b> = malformed JSON (fails structured output, breaker stays closed), <b>reject</b> = permanent error (no retries).</p>
+  </section>
+
+  <section>
+    <h2>Request</h2>
+    <label for="prompt">Prompt</label>
+    <textarea id="prompt" rows="4">Extract the job details from this posting:
+
+Software Engineer Intern (6 months, PPO). Gurugram, on-site. Stipend ₹75,000/month during the internship; ₹1.5L/month on conversion.</textarea>
+    <div class="row">
+      <div><label for="task">task_type</label>
+        <select id="task"><option value="">(default)</option><option>extract</option><option>summarize</option><option>chat</option><option>code</option></select></div>
+      <div><label for="tenant">tenant</label><input id="tenant" placeholder="e.g. candidate-42" value="candidate-42"></div>
+      <div><label for="maxcost">max_cost (USD)</label><input id="maxcost" type="number" step="0.0001" placeholder="none"></div>
+    </div>
+    <div class="check"><input type="checkbox" id="structured" checked><label for="structured" style="margin:0;color:inherit">Structured output: validate the reply against this JSON Schema</label></div>
+    <textarea id="schema" class="code" rows="9"></textarea>
+    <div class="actions" style="margin-top:12px">
+      <button id="btn-explain">Explain (dry run)</button>
+      <button id="btn-route" class="primary">Route</button>
+      <button id="btn-batch">Batch: 20 postings</button>
+      <button id="btn-traffic">Start traffic</button>
+      <span class="hint" id="busy"></span>
+    </div>
+  </section>
+
+  <section id="result-section">
+    <h2>Result</h2>
+    <div id="result"><div class="empty">Explain or route a request to see the decision.</div></div>
+  </section>
+
+  <section>
+    <h2>Cost per tenant</h2>
+    <div id="tenants"><div class="empty">Requests with a tenant show up here.</div></div>
+  </section>
+</div>
+
+<div>
+  <section>
+    <h2>Live events</h2>
+    <div class="log" id="log"><div class="empty" style="display:block">Waiting for traffic…</div></div>
+  </section>
+</div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const usd = (v) => v == null ? "–" : (v === 0 ? "$0" : v < 0.01 ? "$" + v.toFixed(6) : "$" + v.toFixed(4));
+const ms = (v) => v == null ? "–" : v < 10 ? v.toFixed(1) + " ms" : Math.round(v) + " ms";
+const pct = (v) => (v * 100).toFixed(0) + "%";
+
+const JOB_SCHEMA = {
+  type: "object",
+  required: ["title", "employment_type", "stipend_inr_month", "post_conversion_inr_month", "work_mode", "locations"],
+  properties: {
+    title: { type: "string" },
+    employment_type: { enum: ["internship", "full_time", "contract"] },
+    stipend_inr_month: { type: ["integer", "null"], minimum: 0 },
+    post_conversion_inr_month: { type: ["integer", "null"], minimum: 0 },
+    work_mode: { enum: ["on_site", "remote", "hybrid"] },
+    locations: { type: "array", items: { type: "string" } }
+  },
+  additionalProperties: false
+};
+$("schema").value = JSON.stringify(JOB_SCHEMA, null, 2);
+$("structured").addEventListener("change", () => { $("schema").disabled = !$("structured").checked; });
+
+async function api(path, body) {
+  const r = await fetch(path, body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({ error: "bad response" }));
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+function requestBody() {
+  const b = { prompt: $("prompt").value };
+  if ($("task").value) b.task_type = $("task").value;
+  if ($("tenant").value.trim()) b.tenant = $("tenant").value.trim();
+  if ($("maxcost").value !== "") b.max_cost = Number($("maxcost").value);
+  if ($("structured").checked) {
+    try { b.response_schema = JSON.parse($("schema").value); }
+    catch { throw new Error("The schema isn't valid JSON."); }
+  }
+  return b;
+}
+
+// ---------- backends + stats ----------
+const MODES = ["normal", "down", "slow", "garbage", "reject"];
+let lastStates = {};
+
+function renderBackends(list) {
+  $("backends").innerHTML = list.map((b) => {
+    const st = b.circuit_state;
+    const retry = b.circuit_retry_in_ms != null ? ` · probe in ${Math.ceil(b.circuit_retry_in_ms / 1000)}s` : "";
+    const chaos = b.chaos == null ? `<span class="hint">real backend</span>` :
+      `<div class="chaos">${MODES.map((m) => `<button class="${b.chaos === m ? "active" : ""}" data-b="${esc(b.name)}" data-m="${m}">${m}</button>`).join("")}</div>`;
+    return `<div class="card ${st}" id="card-${esc(b.name)}">
+      <div class="top"><span class="name">${esc(b.name)}</span><span class="pill ${st}">${st.replace("_", "-")}${retry}</span></div>
+      <div class="meta">${esc(b.tier)} · ${esc(b.model)}${b.configured ? "" : " · no key"}</div>
+      <dl>
+        <dt>score</dt><dd>${b.score.toFixed(3)}</dd>
+        <dt>p95</dt><dd>${ms(b.score_inputs.p95_ms)}</dd>
+        <dt>error rate</dt><dd class="${b.score_inputs.error_rate > 0.2 ? "bad" : ""}">${pct(b.score_inputs.error_rate)}</dd>
+        <dt>est. cost / req</dt><dd>${usd(b.score_inputs.est_cost_usd)}</dd>
+      </dl>
+      ${chaos}
+    </div>`;
+  }).join("");
+  lastStates = Object.fromEntries(list.map((b) => [b.name, b.circuit_state]));
+}
+
+$("backends").addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-m]");
+  if (!btn) return;
+  try { await api("/api/chaos", { backend: btn.dataset.b, mode: btn.dataset.m }); refresh(); }
+  catch (err) { alertInline(err.message); }
+});
+
+function renderStats(m) {
+  $("s-spend").textContent = usd(m.spend_today_usd);
+  $("s-budget").textContent = m.daily_budget_usd ? `of ${usd(m.daily_budget_usd)} daily budget` : "spend today (no cap)";
+  $("s-bar").style.width = m.daily_budget_usd ? Math.min(100, 100 * m.spend_today_usd / m.daily_budget_usd) + "%" : "0";
+  $("s-routed").textContent = m.routed_requests;
+  $("s-failovers").textContent = m.failovers;
+  $("s-cache").textContent = m.cache_hits;
+  $("s-invalid").textContent = m.invalid_outputs ?? 0;
+}
+
+function renderTenants(list) {
+  if (!list.length) return;
+  $("tenants").innerHTML = `<table><tr><th>tenant</th><th class="n">requests</th><th class="n">cache hits</th><th class="n">failovers</th><th class="n">avg / request</th><th class="n">total</th></tr>
+    ${list.map((t) => `<tr><td>${esc(t.tenant)}</td><td class="n">${t.requests}</td><td class="n">${t.cache_hits}</td><td class="n">${t.failovers}</td><td class="n">${usd(t.avg_cost_usd)}</td><td class="n">${usd(t.spend_usd)}</td></tr>`).join("")}</table>`;
+}
+
+async function refresh() {
+  try {
+    const [b, m, t] = await Promise.all([api("/api/backends"), api("/api/metrics"), api("/api/tenants")]);
+    renderBackends(b.backends); renderStats(m); renderTenants(t.tenants);
+  } catch { /* server restarting; the next tick retries */ }
+}
+setInterval(refresh, 1000);
+refresh();
+
+// ---------- explain / route / batch ----------
+function alertInline(msg) {
+  $("result").innerHTML = `<div class="bad">${esc(msg)}</div>`;
+}
+
+function rankingHtml(ranked, excluded) {
+  const r = ranked.length ? `<ol class="steps">${ranked.map((c, i) => `<li><b>${i + 1}.</b> ${esc(c.backend)} <span class="mono">score ${c.score.toFixed(3)} · ${usd(c.est_cost_usd)} · p95 ${ms(c.p95_ms)} · err ${pct(c.error_rate)}${c.budget_fallback ? " · budget fallback" : ""}</span></li>`).join("")}</ol>` : `<div class="empty">No backend can take this request.</div>`;
+  const x = excluded.length ? `<div style="margin-top:10px"><b style="font-size:13px">Not considered</b><ul class="steps">${excluded.map((e) => `<li><span class="bad">✕</span> ${esc(e.backend)} <span class="mono">${esc(e.reason)}</span></li>`).join("")}</ul></div>` : "";
+  return r + x;
+}
+
+function attemptsHtml(attempts) {
+  return `<ol class="steps">${attempts.map((a) => `<li>${a.ok ? `<span class="ok">✓</span>` : `<span class="bad">✕</span>`} ${esc(a.backend)} #${a.attempt} <span class="mono">${ms(a.latency_ms)}${a.failure ? " · " + a.failure : ""}${a.error ? " · " + esc(a.error).slice(0, 140) : ""}</span></li>`).join("")}</ol>`;
+}
+
+async function run(btn, fn) {
+  document.querySelectorAll(".actions button:not(#btn-traffic)").forEach((b) => (b.disabled = true));
+  $("busy").textContent = "working…";
+  try { await fn(); } catch (e) { alertInline(e.message); }
+  finally { document.querySelectorAll(".actions button:not(#btn-traffic)").forEach((b) => (b.disabled = false)); $("busy").textContent = ""; refresh(); }
+}
+
+$("btn-explain").onclick = () => run(null, async () => {
+  const ex = await api("/api/explain", requestBody());
+  $("result").innerHTML = `<div class="result-head"><span><b>Dry run</b>, nothing was called</span>
+    <span>policy tiers: <b>${ex.allowed_tiers ? esc(ex.allowed_tiers.join(", ")) : "all"}</b></span>
+    ${ex.cache_hit ? `<span class="ok">would be a cache hit</span>` : ""}</div>
+    ${ex.error ? `<div class="bad">${esc(ex.error)}</div>` : ""}
+    ${rankingHtml(ex.ranked, ex.excluded)}`;
+});
+
+$("btn-route").onclick = () => run(null, async () => {
+  const o = await api("/api/route", requestBody());
+  $("result").innerHTML = `<div class="result-head">
+      <span>served by <b>${esc(o.backend)}</b> (${esc(o.tier)})</span>
+      <span>${usd(o.cost_usd)}</span><span>${ms(o.latency_ms)}</span>
+      <span class="${o.failovers ? "warn" : ""}">${o.failovers} failover${o.failovers === 1 ? "" : "s"}</span>
+      ${o.cached ? `<span class="ok">cache hit</span>` : ""}${o.downgraded ? `<span class="warn">budget downgrade</span>` : ""}
+    </div>
+    ${o.attempts.length ? attemptsHtml(o.attempts) : ""}
+    <pre>${esc(o.parsed ? JSON.stringify(o.parsed, null, 2) : o.response)}</pre>`;
+});
+
+const POSTINGS = [
+  "Backend Engineer, Bengaluru, hybrid. ₹28–35 LPA.",
+  "Data Science Intern, 3 months, remote, ₹40k/month stipend.",
+  "Frontend Developer, Pune, on-site, ₹12 LPA.",
+  "ML Engineer Intern (6 months) with PPO, Hyderabad. ₹60k stipend; ₹24 LPA on conversion.",
+  "Product Designer, remote (India), contract, ₹1.2L/month.",
+];
+$("btn-batch").onclick = () => run(null, async () => {
+  const base = requestBody();
+  const items = Array.from({ length: 20 }, (_, i) => ({
+    prompt: `Extract the job details from this posting:\n\n${POSTINGS[i % POSTINGS.length]} (ref ${i + 1})`,
+    tenant: `candidate-${(i % 4) + 1}`,
+  }));
+  const defaults = { task_type: base.task_type, max_cost: base.max_cost, response_schema: base.response_schema };
+  const r = await api("/api/batch", { items, defaults, concurrency: 4 });
+  $("result").innerHTML = `<div class="result-head">
+      <span><b>Batch</b> of ${r.results.length}</span>
+      <span class="ok">${r.succeeded} ok</span>${r.failed ? `<span class="bad">${r.failed} failed</span>` : ""}
+      <span>${usd(r.total_cost_usd)} total</span><span>${ms(r.elapsed_ms)}</span>
+      <span class="${r.failovers ? "warn" : ""}">${r.failovers} failovers</span><span>${r.cache_hits} cache hits</span>
+    </div>
+    <div class="hint">Served by: ${Object.entries(r.by_backend).map(([k, v]) => `${esc(k)} × ${v}`).join(", ") || "none"}</div>
+    ${r.results.filter((x) => !x.ok).length ? `<pre>${esc(r.results.filter((x) => !x.ok).map((x) => `#${x.index + 1}: ${x.error}`).join("\n"))}</pre>` : ""}`;
+});
+
+// Steady background load (one request every 700 ms) so breaker trips,
+// half-open probes and recovery are visible. Prompts vary to skip the cache.
+let traffic = null, trafficN = 0;
+$("btn-traffic").onclick = () => {
+  if (traffic) { clearInterval(traffic); traffic = null; $("btn-traffic").textContent = "Start traffic"; $("btn-traffic").classList.remove("primary"); return; }
+  $("btn-traffic").textContent = "Stop traffic"; $("btn-traffic").classList.add("primary");
+  traffic = setInterval(() => {
+    let body; try { body = requestBody(); } catch { return; }
+    body.prompt = `Extract the job details from this posting:\n\n${POSTINGS[trafficN % POSTINGS.length]} (live ${++trafficN})`;
+    body.tenant = `candidate-${(trafficN % 4) + 1}`;
+    fetch("/api/route", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
+  }, 700);
+};
+
+// ---------- live events ----------
+function line(ev) {
+  const id = ev.id != null ? `#${ev.id} ` : "";
+  switch (ev.type) {
+    case "started": return `${id}<b>request</b> ${ev.task_type ? `task=${esc(ev.task_type)} ` : ""}${ev.tenant ? `tenant=${esc(ev.tenant)} ` : ""}${ev.structured ? "structured " : ""}`;
+    case "cache_hit": return `${id}<span class="ok">cache hit</span> (${esc(ev.backend)})`;
+    case "ranked": return `${id}ranked ${ev.candidates.map((c) => esc(c.backend)).join(" → ") || "(none)"}${ev.excluded.length ? ` <span class="t">· ${ev.excluded.length} excluded</span>` : ""}`;
+    case "attempt": return `${id}${ev.ok ? `<span class="ok">✓</span>` : `<span class="bad">✕</span>`} ${esc(ev.backend)} #${ev.attempt} ${ms(ev.latency_ms)}${ev.failure ? ` <span class="${ev.failure === "invalid_output" ? "warn" : "bad"}">${ev.failure}</span>` : ""}`;
+    case "breaker": return `<span class="${ev.state === "open" ? "bad" : ev.state === "closed" ? "ok" : "warn"}">breaker ${esc(ev.backend)} → ${ev.state.replace("_", "-")}</span>`;
+    case "routed": return `${id}<b>routed</b> to ${esc(ev.backend)} · ${usd(ev.cost_usd)} · ${ms(ev.latency_ms)}${ev.failovers ? ` · <span class="warn">${ev.failovers} failover</span>` : ""}${ev.downgraded ? ` · <span class="warn">downgraded</span>` : ""}`;
+    case "failed": return `${id}<span class="bad">failed: ${esc(ev.error).slice(0, 160)}</span>`;
+    case "chaos": return `<span class="warn">chaos: ${esc(ev.backend)} set to ${esc(ev.mode)}</span>`;
+    default: return esc(JSON.stringify(ev));
+  }
+}
+
+function addLog(ev) {
+  const log = $("log");
+  const empty = log.querySelector(".empty"); if (empty) empty.remove();
+  const d = document.createElement("div");
+  const t = new Date(ev.ts_ms || Date.now());
+  d.innerHTML = `<span class="t">${t.toLocaleTimeString([], { hour12: false })}</span><span>${line(ev)}</span>`;
+  log.prepend(d);
+  while (log.children.length > 300) log.lastChild.remove();
+  if (ev.backend && (ev.type === "breaker" || ev.type === "attempt")) {
+    const card = document.getElementById("card-" + ev.backend);
+    if (card) { card.classList.add("flash"); setTimeout(() => card.classList.remove("flash"), 400); }
+    if (ev.type === "breaker") refresh();
+  }
+}
+
+function connect() {
+  const es = new EventSource("/api/events");
+  es.onopen = () => { $("live-dot").classList.add("on"); $("live-text").textContent = "live"; };
+  es.onmessage = (m) => { try { addLog(JSON.parse(m.data)); } catch {} };
+  es.onerror = () => { $("live-dot").classList.remove("on"); $("live-text").textContent = "reconnecting…"; };
+}
+connect();
+</script>
+</body>
+</html>

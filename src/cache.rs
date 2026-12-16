@@ -43,6 +43,36 @@ impl PromptCache {
         hex::encode(h.finalize())
     }
 
+    /// Like [`key`](Self::key), but a response schema also changes the
+    /// answer, so it is part of the key. Without a schema the key is the
+    /// same as `key`, so existing cache entries stay valid.
+    pub fn key_with_schema(
+        task_type: Option<&str>,
+        max_tokens: u32,
+        prompt: &str,
+        schema: Option<&serde_json::Value>,
+    ) -> String {
+        match schema {
+            None => Self::key(task_type, max_tokens, prompt),
+            Some(s) => {
+                let mut p = String::with_capacity(prompt.len() + 64);
+                p.push_str(prompt);
+                p.push('\0');
+                p.push_str(&s.to_string());
+                Self::key(task_type, max_tokens, &p)
+            }
+        }
+    }
+
+    /// Whether `key` would hit, without touching the entry.
+    pub fn peek(&self, key: &str, now_ms: u64) -> bool {
+        self.cfg.enabled
+            && self
+                .map
+                .get(key)
+                .is_some_and(|e| !self.expired(e.inserted_ms, now_ms))
+    }
+
     pub fn get(&self, key: &str, now_ms: u64) -> Option<CachedCompletion> {
         if !self.cfg.enabled {
             return None;

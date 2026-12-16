@@ -14,9 +14,43 @@ The design doc, [docs/DESIGN.md](docs/DESIGN.md), covers the alternatives consid
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| `route_completion` | `prompt`, `task_type?`, `max_cost?` (USD), `max_latency_ms?`, `max_tokens?` | response text, chosen backend/model/tier, cost, latency, tokens, failovers, every attempt made, and `cached`/`downgraded` flags |
+| `route_completion` | `prompt`, `task_type?`, `max_cost?` (USD), `max_latency_ms?`, `max_tokens?`, `tenant?`, `response_schema?` | response text, `parsed` JSON (with a schema), chosen backend/model/tier, cost, latency, tokens, failovers, every attempt made, and `cached`/`downgraded` flags |
+| `route_batch` | `items[]` (`prompt`, `task_type?`, `tenant?`, `max_cost?`), `defaults?`, `concurrency?` | per-item results in input order, plus total cost, failovers, cache hits and requests per backend |
+| `explain_route` | same as `route_completion` | dry run: the order backends would be tried in, with scores, and the reason every other backend was left out. Calls nothing. |
 | `list_backends` | none | per backend: health, circuit state (and time until the next probe), current score and its inputs |
-| `get_metrics` | none | per backend: p50/p95 latency, error rate, tokens and spend; today's spend against the budget; cache hits and failovers |
+| `get_metrics` | none | per backend: p50/p95 latency, error rate, tokens and spend; today's spend against the budget; cache hits, failovers and invalid outputs caught |
+| `tenant_usage` | none | spend, requests, cache hits and failovers per `tenant`, most expensive first |
+
+## What's new in this version
+
+| Feature | Why it matters for an agent product |
+|---|---|
+| **Structured outputs** (`response_schema`) | The router asks for JSON, extracts it (fences and chatter included), and validates it against the schema. A reply that breaks the schema fails over to the next backend and counts against that backend's error rate, *without* tripping its breaker (the backend is up; its output is wrong). Callers get `parsed`, which they can trust. Built for jobs like pulling stipend, post-conversion pay, work mode and location out of a posting into separate fields. |
+| **`explain_route`** | A dry run of the routing decision: the ranked backends with their scores, and a reason for every backend that was left out (policy tier, open breaker, `max_cost`, `max_latency_ms`, budget). Every no has a reason. |
+| **Per-tenant cost** (`tenant`, `budget.per_tenant_daily_usd`) | Attribute spend to a candidate, a job or a customer and cap it per day. `tenant_usage` answers "what does one user cost us per morning?". |
+| **`route_batch`** | Bounded-concurrency batches (1-32 in flight) for nightly or morning runs over many postings. Order is kept and one failure doesn't stop the batch. |
+| **Error-rate decay** (`scoring.error_half_life_secs`) | Fixes a blind spot in score-based routing: once errors push a backend down the ranking it gets no traffic, so its error rate never changes and it can stay shut out after it recovers. With a half-life, old failures fade, the backend drifts back up and gets traffic that measures it again. |
+| **Web console + live events** | `--console` (or `server.metrics_addr` while running under an MCP client) serves a local UI: backend cards with circuit state and scores, spend against budget, a request panel (explain, route, batch, steady traffic), cost per tenant, and a live feed of every routing decision over server-sent events. |
+| **Chaos controls** | Set any mock backend to `down`, `slow`, `garbage` or `reject` at runtime and watch retries, failover, the breaker opening, half-open probes and recovery. |
+
+## Web console
+
+```bash
+cargo run --release -- --config configs/router.demo.toml --console
+# open http://127.0.0.1:9464/
+```
+
+![Console with the economy backend's breaker open](docs/img/console-breaker-open.png)
+
+`configs/router.demo.toml` uses four mock backends, a 6 s breaker cool-down and a 4 s error half-life, so a full outage-and-recovery cycle takes about 20 seconds. A quick demo:
+
+1. Pick `task_type = extract`, keep *structured output* on, and press **Explain**: the ranking, plus why `premium` is excluded (tier not allowed for `extract`).
+2. **Route**: economy wins and the validated JSON comes back in `parsed`.
+3. **Start traffic**, then set `economy` to **down**: retries, then failover to the next backend. After three consecutive failures the breaker opens and the card turns red, with a countdown to the next probe.
+4. Set `economy` back to **normal**: the half-open probe succeeds, the breaker closes and traffic returns.
+5. Set `economy` to **garbage** and route again: the reply fails the schema, the attempt shows `invalid_output`, and the next backend answers. The breaker stays closed.
+
+The console API is the same router the MCP tools use: `GET /api/backends`, `/api/metrics`, `/api/tenants`, `/api/events` (SSE), `POST /api/route`, `/api/explain`, `/api/batch`, `/api/chaos`. It has no auth, so keep it on loopback.
 
 ## Architecture
 
@@ -56,7 +90,10 @@ flowchart LR
 | `store.rs` | SQLite schema, startup reload, background writer. |
 | `cache.rs`, `budget.rs` | Prompt cache with TTL; UTC-day spend tracking. |
 | `router.rs` | Ties it together: selection, retries, failover, accounting. |
-| `server.rs` | The three MCP tools. |
+| `server.rs` | The six MCP tools. |
+| `structured.rs` | JSON extraction from replies, schema validation, and schema-driven mock replies. |
+| `events.rs` | Broadcast channel of routing events for the console. |
+| `console.rs` | Web console, JSON API, SSE event stream and `/metrics`. |
 | `telemetry.rs` | Prometheus registry, `/metrics` endpoint, tracing setup. |
 
 ## Design decision: stateless calls, persistent metrics
@@ -251,8 +288,8 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-- **Unit tests (37):** breaker transitions (threshold, cool-down, probe limit, reopen, snapshot round-trip), scoring (weighted sum, filters, weight sensitivity, tie order), percentiles and window bounds, cache TTL/eviction/key, budget rollover and overshoot, SQLite round-trip/pruning/reopen, config validation, Prometheus rendering, mock behaviour.
-- **`tests/failover.rs` (12):** mock backends with scripted outages prove failover, retry vs. no-retry on transient vs. permanent errors, error-rate steering before the breaker trips, breaker open → half-open → closed, all-down errors, `max_cost` filtering, task_type policy, budget reject/downgrade, downgrade fallback under budget pressure, cache hits, and **breaker and metrics surviving a restart** against the same SQLite file.
+- **Unit tests (42):** structured-output extraction, validation and schema synthesis, decayed error rate, and breaker transitions (threshold, cool-down, probe limit, reopen, snapshot round-trip), scoring (weighted sum, filters, weight sensitivity, tie order), percentiles and window bounds, cache TTL/eviction/key, budget rollover and overshoot, SQLite round-trip/pruning/reopen, config validation, Prometheus rendering, mock behaviour.
+- **`tests/failover.rs` (18):** mock backends with scripted outages prove failover, invalid structured output failing over without tripping the breaker, `explain_route` reasons, per-tenant attribution and caps, batch ordering, chaos events, retry vs. no-retry on transient vs. permanent errors, error-rate steering before the breaker trips, breaker open → half-open → closed, all-down errors, `max_cost` filtering, task_type policy, budget reject/downgrade, downgrade fallback under budget pressure, cache hits, and **breaker and metrics surviving a restart** against the same SQLite file.
 - **`tests/http_backends.rs` (6):** OpenAI/Groq, Anthropic and Ollama wire formats against `wiremock`, plus status-code classification and the empty-completion case.
 - **`tests/mcp_stdio.rs` (2):** spawns the real binary and speaks MCP JSON-RPC over stdio: tool list, failover through `route_completion`, and tool errors.
 - **`tests/live_router.rs` (1, ignored by default):** the full router over real HTTP against a local Ollama server. A backend with an unknown model fails with a real 404, which must be treated as permanent (not retried) before the router fails over to the OpenAI adapter pointed at Ollama's OpenAI-compatible `/v1`. The test then checks a cache hit and that the failure is still remembered after a restart from SQLite.

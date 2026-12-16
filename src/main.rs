@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use mcp_inference_router::config::RouterConfig;
+use mcp_inference_router::console;
 use mcp_inference_router::router::Router;
 use mcp_inference_router::server::InferenceRouterServer;
 use mcp_inference_router::telemetry::{self, Telemetry};
@@ -21,6 +22,11 @@ fn config_path() -> String {
         }
     }
     std::env::var("ROUTER_CONFIG").unwrap_or_else(|_| "router.toml".into())
+}
+
+/// `--console`: serve only the web console (no MCP stdio), for demos.
+fn console_only() -> bool {
+    std::env::args().any(|a| a == "--console")
 }
 
 #[tokio::main]
@@ -44,23 +50,34 @@ async fn run() -> anyhow::Result<()> {
     tracing::info!(config = %path, db = %cfg.server.db_path, "starting mcp-inference-router");
 
     let telemetry = Arc::new(Telemetry::new());
-    if !cfg.server.metrics_addr.is_empty() {
-        let t = telemetry.clone();
-        let addr = cfg.server.metrics_addr.clone();
-        tokio::spawn(async move {
-            // Several MCP clients may each start a copy of this server; only
-            // the first gets the port, and the rest keep running without it.
-            if let Err(e) = t.serve(&addr).await {
-                tracing::warn!(%addr, error = %e, "metrics endpoint disabled");
-            }
-        });
-    }
-
+    let addr = cfg.server.metrics_addr.clone();
     let router = Arc::new(
-        Router::from_config(cfg, telemetry)
+        Router::from_config(cfg, telemetry.clone())
             .await
             .context("initialising router")?,
     );
+
+    if console_only() {
+        anyhow::ensure!(!addr.is_empty(), "--console needs server.metrics_addr");
+        tracing::info!("console-only mode: open http://{addr}/");
+        tokio::select! {
+            r = console::serve(&addr, router.clone(), telemetry) => r?,
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        router.flush().await;
+        return Ok(());
+    }
+
+    if !addr.is_empty() {
+        let (r, t) = (router.clone(), telemetry);
+        tokio::spawn(async move {
+            // Several MCP clients may each start a copy of this server; only
+            // the first gets the port, and the rest keep running without it.
+            if let Err(e) = console::serve(&addr, r, t).await {
+                tracing::warn!(%addr, error = %e, "console and metrics endpoint disabled");
+            }
+        });
+    }
     let service = InferenceRouterServer::new(router.clone())
         .serve(stdio())
         .await

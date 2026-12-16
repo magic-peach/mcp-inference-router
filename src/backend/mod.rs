@@ -19,6 +19,10 @@ pub struct CompletionRequest {
     /// Per-call deadline; the router derives it from `max_latency_ms` or the
     /// backend's configured timeout.
     pub timeout: Duration,
+    /// Set when the caller asked for structured output. Real adapters ignore
+    /// it (the instruction is already in the prompt); the mock uses it to
+    /// produce a matching JSON reply.
+    pub response_schema: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +86,12 @@ pub trait Backend: Send + Sync {
     /// skips such backends instead of counting their calls as errors.
     fn is_configured(&self) -> bool {
         true
+    }
+
+    /// The mock behind this backend, if it is one. Lets the console's chaos
+    /// controls change a mock's behaviour at runtime.
+    fn as_mock(&self) -> Option<&mock::MockBackend> {
+        None
     }
 
     fn cost_usd(&self, input_tokens: u32, output_tokens: u32) -> f64 {
