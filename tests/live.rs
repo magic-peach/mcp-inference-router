@@ -51,6 +51,7 @@ async fn run(c: BackendConfig) {
             max_tokens: 200,
             timeout: Duration::from_secs(120),
             response_schema: None,
+            repair: false,
         })
         .await
         .unwrap_or_else(|e| panic!("{} ({}) failed: {e}", c.name, c.model));

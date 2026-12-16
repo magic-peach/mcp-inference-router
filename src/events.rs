@@ -37,6 +37,10 @@ pub enum RouteEvent {
         attempt: u32,
         ok: bool,
         latency_ms: f64,
+        /// A repair call: the invalid reply and its errors sent back to the
+        /// same backend.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        repair: bool,
         /// "transport" (timeouts, 5xx, auth) or "invalid_output" (schema).
         #[serde(skip_serializing_if = "Option::is_none")]
         failure: Option<&'static str>,

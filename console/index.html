@@ -105,13 +105,14 @@
       <div class="stat"><div class="v" id="s-failovers">0</div><div class="k">failovers</div></div>
       <div class="stat"><div class="v" id="s-cache">0</div><div class="k">cache hits</div></div>
       <div class="stat"><div class="v" id="s-invalid">0</div><div class="k">invalid outputs caught</div></div>
+      <div class="stat"><div class="v" id="s-repairs">0</div><div class="k" id="s-repairs-k">repaired on the same backend</div></div>
     </div>
   </section>
 
   <section>
     <h2>Backends</h2>
     <div class="backends" id="backends"><div class="empty">Loading…</div></div>
-    <p class="hint" style="margin:10px 0 0">Chaos buttons only affect mock backends. <b>down</b> = transient failures (trips the breaker), <b>slow</b> = 10× latency, <b>garbage</b> = malformed JSON (fails structured output, breaker stays closed), <b>reject</b> = permanent error (no retries).</p>
+    <p class="hint" style="margin:10px 0 0">Chaos buttons only affect mock backends. <b>down</b> = transient failures (trips the breaker), <b>slow</b> = 10× latency, <b>garbage</b> = malformed JSON every time, repairs included (repair, then failover; breaker stays closed), <b>garbage_once</b> = one field wrong, the repair fixes it (no failover), <b>reject</b> = permanent error (no retries).</p>
   </section>
 
   <section>
@@ -199,7 +200,7 @@ function requestBody() {
 }
 
 // ---------- backends + stats ----------
-const MODES = ["normal", "down", "slow", "garbage", "reject"];
+const MODES = ["normal", "down", "slow", "garbage", "garbage_once", "reject"];
 let lastStates = {};
 
 function renderBackends(list) {
@@ -238,6 +239,7 @@ function renderStats(m) {
   $("s-failovers").textContent = m.failovers;
   $("s-cache").textContent = m.cache_hits;
   $("s-invalid").textContent = m.invalid_outputs ?? 0;
+  $("s-repairs").textContent = `${m.repairs_succeeded ?? 0}/${m.repairs ?? 0}`;
 }
 
 function renderTenants(list) {
@@ -267,7 +269,7 @@ function rankingHtml(ranked, excluded) {
 }
 
 function attemptsHtml(attempts) {
-  return `<ol class="steps">${attempts.map((a) => `<li>${a.ok ? `<span class="ok">✓</span>` : `<span class="bad">✕</span>`} ${esc(a.backend)} #${a.attempt} <span class="mono">${ms(a.latency_ms)}${a.failure ? " · " + a.failure : ""}${a.error ? " · " + esc(a.error).slice(0, 140) : ""}</span></li>`).join("")}</ol>`;
+  return `<ol class="steps">${attempts.map((a) => `<li>${a.ok ? `<span class="ok">✓</span>` : `<span class="bad">✕</span>`} ${esc(a.backend)} #${a.attempt}${a.repair ? " <b>repair</b>" : ""} <span class="mono">${ms(a.latency_ms)} · ${usd(a.cost_usd)}${a.failure ? " · " + a.failure : ""}${a.repaired ? " · repaired" : ""}${a.error ? " · " + esc(a.error).slice(0, 140) : ""}</span></li>`).join("")}</ol>`;
 }
 
 async function run(btn, fn) {
@@ -344,7 +346,7 @@ function line(ev) {
     case "started": return `${id}<b>request</b> ${ev.task_type ? `task=${esc(ev.task_type)} ` : ""}${ev.tenant ? `tenant=${esc(ev.tenant)} ` : ""}${ev.structured ? "structured " : ""}`;
     case "cache_hit": return `${id}<span class="ok">cache hit</span> (${esc(ev.backend)})`;
     case "ranked": return `${id}ranked ${ev.candidates.map((c) => esc(c.backend)).join(" → ") || "(none)"}${ev.excluded.length ? ` <span class="t">· ${ev.excluded.length} excluded</span>` : ""}`;
-    case "attempt": return `${id}${ev.ok ? `<span class="ok">✓</span>` : `<span class="bad">✕</span>`} ${esc(ev.backend)} #${ev.attempt} ${ms(ev.latency_ms)}${ev.failure ? ` <span class="${ev.failure === "invalid_output" ? "warn" : "bad"}">${ev.failure}</span>` : ""}`;
+    case "attempt": return `${id}${ev.ok ? `<span class="ok">✓</span>` : `<span class="bad">✕</span>`} ${esc(ev.backend)} #${ev.attempt}${ev.repair ? " repair" : ""} ${ms(ev.latency_ms)}${ev.failure ? ` <span class="${ev.failure === "invalid_output" ? "warn" : "bad"}">${ev.failure}</span>` : ""}`;
     case "breaker": return `<span class="${ev.state === "open" ? "bad" : ev.state === "closed" ? "ok" : "warn"}">breaker ${esc(ev.backend)} → ${ev.state.replace("_", "-")}</span>`;
     case "routed": return `${id}<b>routed</b> to ${esc(ev.backend)} · ${usd(ev.cost_usd)} · ${ms(ev.latency_ms)}${ev.failovers ? ` · <span class="warn">${ev.failovers} failover</span>` : ""}${ev.downgraded ? ` · <span class="warn">downgraded</span>` : ""}`;
     case "failed": return `${id}<span class="bad">failed: ${esc(ev.error).slice(0, 160)}</span>`;

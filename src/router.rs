@@ -47,11 +47,34 @@ pub struct Attempt {
     pub attempt: u32,
     pub ok: bool,
     pub latency_ms: f64,
+    /// What this call cost. Invalid replies are billed too; transport
+    /// failures cost nothing.
+    pub cost_usd: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// "transport" or "invalid_output" when `ok` is false.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    /// This call was a repair: the original prompt, the invalid reply and
+    /// the validator's errors, sent back to the same backend.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repair: bool,
+    /// This invalid reply was fixed by the repair call that followed it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repaired: bool,
+}
+
+/// What one backend call produced.
+enum CallResult {
+    Valid(backend::CompletionResponse, Option<serde_json::Value>),
+    /// The backend answered, but the reply broke the `response_schema`.
+    Invalid {
+        resp: backend::CompletionResponse,
+        errors: Vec<String>,
+    },
+    Failed(BackendError),
+    /// The breaker did not admit the call.
+    Refused,
 }
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
@@ -66,6 +89,8 @@ pub struct RouteOutcome {
     pub backend: String,
     pub model: String,
     pub tier: String,
+    /// Everything this request cost: the answer plus any invalid replies
+    /// and repairs before it (the sum of `attempts[].cost_usd`).
     pub cost_usd: f64,
     /// Wall-clock time for the whole route, including retries and failover.
     pub latency_ms: f64,
@@ -153,6 +178,10 @@ pub struct MetricsReport {
     pub cache_entries: usize,
     /// Replies rejected by a response_schema (this process).
     pub invalid_outputs: u64,
+    /// Repair calls made for invalid replies, and how many of them came
+    /// back valid (this process).
+    pub repairs: u64,
+    pub repairs_succeeded: u64,
 }
 
 /// What a route *would* do, without calling anything.
@@ -242,6 +271,8 @@ pub struct Router {
     cache_hits: AtomicU64,
     failovers: AtomicU64,
     invalid_outputs: AtomicU64,
+    repairs: AtomicU64,
+    repairs_succeeded: AtomicU64,
     next_id: AtomicU64,
     events: EventBus,
     tenants: DashMap<String, TenantState>,
@@ -327,6 +358,8 @@ impl Router {
             cache_hits: AtomicU64::new(0),
             failovers: AtomicU64::new(0),
             invalid_outputs: AtomicU64::new(0),
+            repairs: AtomicU64::new(0),
+            repairs_succeeded: AtomicU64::new(0),
             next_id: AtomicU64::new(1),
             events: EventBus::new(),
             tenants: DashMap::new(),
@@ -474,11 +507,14 @@ impl Router {
                     );
                     let latency_ms = elapsed_ms(started);
                     self.tenant_record(req.tenant.as_deref(), cost, false, failovers, done);
+                    // The budget and tenant already hold the invalid replies'
+                    // cost; report the whole bill to the caller.
+                    let total_cost: f64 = attempts.iter().map(|a| a.cost_usd).sum();
                     self.events.publish(RouteEvent::Routed {
                         id,
                         ts_ms: done,
                         backend: slot.backend.name().to_string(),
-                        cost_usd: cost,
+                        cost_usd: total_cost,
                         latency_ms,
                         failovers,
                         downgraded,
@@ -486,7 +522,7 @@ impl Router {
                     info!(
                         backend = slot.backend.name(),
                         score,
-                        cost_usd = cost,
+                        cost_usd = total_cost,
                         latency_ms,
                         failovers,
                         downgraded,
@@ -500,7 +536,7 @@ impl Router {
                         backend: slot.backend.name().to_string(),
                         model: slot.backend.model().to_string(),
                         tier: slot.backend.tier().to_string(),
-                        cost_usd: cost,
+                        cost_usd: total_cost,
                         latency_ms,
                         input_tokens: resp.input_tokens,
                         output_tokens: resp.output_tokens,
@@ -636,7 +672,9 @@ impl Router {
     /// Changes a mock backend's behaviour at runtime (console chaos controls).
     pub fn set_chaos(&self, backend: &str, mode: &str) -> Result<(), String> {
         let behavior = crate::backend::mock::MockBehavior::parse(mode).ok_or_else(|| {
-            format!("unknown mode {mode:?}: use normal, down, reject, slow or garbage")
+            format!(
+                "unknown mode {mode:?}: use normal, down, reject, slow, garbage or garbage_once"
+            )
         })?;
         let slot = self
             .slot(backend)
@@ -937,8 +975,10 @@ impl Router {
         }
     }
 
-    /// Tries one backend up to `retry.max_attempts` times. Returns `None`
-    /// when the router should fall back to the next candidate.
+    /// Tries one backend up to `retry.max_attempts` times. A reply that
+    /// breaks the `response_schema` is not retried as-is: it gets up to
+    /// `structured.repair_attempts` repair calls on the same backend first.
+    /// Returns `None` when the router should fall back to the next candidate.
     async fn try_backend(
         &self,
         id: u64,
@@ -947,7 +987,6 @@ impl Router {
         max_tokens: u32,
         attempts: &mut Vec<Attempt>,
     ) -> Option<(backend::CompletionResponse, Option<serde_json::Value>)> {
-        let name = slot.backend.name();
         let mut timeout = Duration::from_millis(slot.cfg.timeout_ms);
         if let Some(max) = req.max_latency_ms {
             timeout = timeout.min(Duration::from_millis(max));
@@ -957,117 +996,187 @@ impl Router {
             max_tokens,
             timeout,
             response_schema: req.response_schema.clone(),
+            repair: false,
         };
 
-        for attempt in 1..=self.cfg.retry.max_attempts {
-            let admitted = self
-                .breakers
-                .get_mut(name)
-                .is_some_and(|mut b| b.try_acquire(now_ms()));
-            if !admitted {
-                debug!(backend = name, "breaker refused call");
-                return None;
-            }
-
-            let t0 = Instant::now();
-            // Outer timeout guards against an adapter that ignores its own.
-            let result = match tokio::time::timeout(
-                timeout + Duration::from_millis(50),
-                slot.backend.complete(&call),
-            )
-            .await
-            {
-                Ok(r) => r,
-                Err(_) => Err(BackendError::Transient(format!(
-                    "{name}: deadline exceeded"
-                ))),
-            };
-            let latency_ms = elapsed_ms(t0);
-            // A reply that breaks the schema is a failure for this backend,
-            // but not one the breaker should see: the backend is reachable.
-            let (result, invalid) = match (result, &req.response_schema) {
-                (Ok(resp), Some(schema)) => match structured::parse_reply(schema, &resp.text) {
-                    Ok(v) => (Ok((resp, Some(v))), None),
-                    Err(why) => (
-                        Err(BackendError::Permanent(format!("invalid output: {why}"))),
-                        Some(resp),
-                    ),
-                },
-                (Ok(resp), None) => (Ok((resp, None)), None),
-                (Err(e), _) => (Err(e), None),
-            };
-            let ok = result.is_ok();
-            // Invalid output was still generated, so it still costs money.
-            let (inp, out) = match (&result, &invalid) {
-                (Ok((r, _)), _) | (Err(_), Some(r)) => (r.input_tokens, r.output_tokens),
-                _ => (0, 0),
-            };
-            let cost = if ok || invalid.is_some() {
-                slot.backend.cost_usd(inp, out)
-            } else {
-                0.0
-            };
-            if invalid.is_some() {
-                self.invalid_outputs.fetch_add(1, Ordering::Relaxed);
-                self.budget.add(cost, now_ms());
-                self.tenant_spend_only(req.tenant.as_deref(), cost);
-            }
-            self.record(name, latency_ms, ok, inp, out, cost, invalid.is_none())
-                .await;
-            self.telemetry.observe(name, latency_ms, ok, inp, out, cost);
-            self.events.publish(RouteEvent::Attempt {
-                id,
-                ts_ms: now_ms(),
-                backend: name.to_string(),
-                attempt,
-                ok,
-                latency_ms,
-                failure: (!ok).then_some(if invalid.is_some() {
-                    "invalid_output"
-                } else {
-                    "transport"
-                }),
-                error: result.as_ref().err().map(ToString::to_string),
-            });
-
-            match result {
-                Ok(pair) => {
-                    attempts.push(Attempt {
-                        backend: name.to_string(),
-                        attempt,
-                        ok: true,
-                        latency_ms,
-                        error: None,
-                        failure: None,
-                    });
-                    return Some(pair);
+        let mut n = 0;
+        for retry in 1..=self.cfg.retry.max_attempts {
+            n += 1;
+            match self.call_once(id, slot, req, &call, n, attempts).await {
+                CallResult::Valid(resp, parsed) => return Some((resp, parsed)),
+                CallResult::Refused => return None,
+                CallResult::Invalid { resp, errors } => {
+                    return self
+                        .repair(id, slot, req, &call, resp, errors, &mut n, attempts)
+                        .await;
                 }
-                Err(e) => {
-                    warn!(backend = name, attempt, error = %e, "backend call failed");
-                    let transient = e.is_transient();
-                    attempts.push(Attempt {
-                        backend: name.to_string(),
-                        attempt,
-                        ok: false,
-                        latency_ms,
-                        error: Some(e.to_string()),
-                        failure: Some(
-                            if invalid.is_some() {
-                                "invalid_output"
-                            } else {
-                                "transport"
-                            }
-                            .into(),
-                        ),
-                    });
-                    if !transient || attempt == self.cfg.retry.max_attempts {
+                CallResult::Failed(e) => {
+                    if !e.is_transient() || retry == self.cfg.retry.max_attempts {
                         return None;
                     }
-                    tokio::time::sleep(self.backoff(attempt)).await;
+                    tokio::time::sleep(self.backoff(retry)).await;
                 }
             }
         }
         None
+    }
+
+    /// Asks the same backend to fix an invalid reply: the original prompt,
+    /// the reply it gave and the validator's errors. Cheaper than re-running
+    /// the whole request on the next (usually pricier) backend.
+    #[allow(clippy::too_many_arguments)]
+    async fn repair(
+        &self,
+        id: u64,
+        slot: &Slot,
+        req: &RouteRequest,
+        call: &CompletionRequest,
+        mut bad: backend::CompletionResponse,
+        mut errors: Vec<String>,
+        n: &mut u32,
+        attempts: &mut Vec<Attempt>,
+    ) -> Option<(backend::CompletionResponse, Option<serde_json::Value>)> {
+        let mut invalid_idx = attempts.len() - 1;
+        for _ in 0..self.cfg.structured.repair_attempts {
+            let fix = CompletionRequest {
+                prompt: structured::repair_prompt(&call.prompt, &bad.text, &errors),
+                repair: true,
+                ..call.clone()
+            };
+            *n += 1;
+            self.repairs.fetch_add(1, Ordering::Relaxed);
+            match self.call_once(id, slot, req, &fix, *n, attempts).await {
+                CallResult::Valid(resp, parsed) => {
+                    attempts[invalid_idx].repaired = true;
+                    self.repairs_succeeded.fetch_add(1, Ordering::Relaxed);
+                    self.telemetry.repair(true);
+                    info!(backend = slot.backend.name(), "invalid output repaired");
+                    return Some((resp, parsed));
+                }
+                CallResult::Invalid { resp, errors: e } => {
+                    self.telemetry.repair(false);
+                    invalid_idx = attempts.len() - 1;
+                    bad = resp;
+                    errors = e;
+                }
+                CallResult::Failed(_) | CallResult::Refused => {
+                    self.telemetry.repair(false);
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    /// One call to one backend: breaker admission, the call itself, schema
+    /// validation, accounting, the event and the `attempts` entry.
+    async fn call_once(
+        &self,
+        id: u64,
+        slot: &Slot,
+        req: &RouteRequest,
+        call: &CompletionRequest,
+        attempt: u32,
+        attempts: &mut Vec<Attempt>,
+    ) -> CallResult {
+        let name = slot.backend.name();
+        let admitted = self
+            .breakers
+            .get_mut(name)
+            .is_some_and(|mut b| b.try_acquire(now_ms()));
+        if !admitted {
+            debug!(backend = name, "breaker refused call");
+            return CallResult::Refused;
+        }
+
+        let t0 = Instant::now();
+        // Outer timeout guards against an adapter that ignores its own.
+        let result = match tokio::time::timeout(
+            call.timeout + Duration::from_millis(50),
+            slot.backend.complete(call),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => Err(BackendError::Transient(format!(
+                "{name}: deadline exceeded"
+            ))),
+        };
+        let latency_ms = elapsed_ms(t0);
+        // A reply that breaks the schema is a failure for this backend, but
+        // not one the breaker should see: the backend is reachable.
+        let outcome = match (result, &req.response_schema) {
+            (Ok(resp), Some(schema)) => match structured::check_reply(schema, &resp.text) {
+                Ok(v) => CallResult::Valid(resp, Some(v)),
+                Err(errors) => CallResult::Invalid { resp, errors },
+            },
+            (Ok(resp), None) => CallResult::Valid(resp, None),
+            (Err(e), _) => CallResult::Failed(e),
+        };
+        let (ok, invalid) = match &outcome {
+            CallResult::Valid(..) => (true, false),
+            CallResult::Invalid { .. } => (false, true),
+            _ => (false, false),
+        };
+        // Invalid output was still generated, so it still costs money.
+        let (inp, out) = match &outcome {
+            CallResult::Valid(r, _) | CallResult::Invalid { resp: r, .. } => {
+                (r.input_tokens, r.output_tokens)
+            }
+            _ => (0, 0),
+        };
+        let cost = if ok || invalid {
+            slot.backend.cost_usd(inp, out)
+        } else {
+            0.0
+        };
+        if invalid {
+            self.invalid_outputs.fetch_add(1, Ordering::Relaxed);
+            self.budget.add(cost, now_ms());
+            self.tenant_spend_only(req.tenant.as_deref(), cost);
+        }
+        self.record(name, latency_ms, ok, inp, out, cost, !invalid)
+            .await;
+        self.telemetry.observe(name, latency_ms, ok, inp, out, cost);
+
+        let error = match &outcome {
+            CallResult::Invalid { errors, .. } => {
+                Some(format!("invalid output: {}", errors.join("; ")))
+            }
+            CallResult::Failed(e) => Some(e.to_string()),
+            _ => None,
+        };
+        let failure = (!ok).then_some(if invalid {
+            "invalid_output"
+        } else {
+            "transport"
+        });
+        if let Some(e) = &error {
+            warn!(backend = name, attempt, repair = call.repair, error = %e, "backend call failed");
+        }
+        self.events.publish(RouteEvent::Attempt {
+            id,
+            ts_ms: now_ms(),
+            backend: name.to_string(),
+            attempt,
+            ok,
+            latency_ms,
+            repair: call.repair,
+            failure,
+            error: error.clone(),
+        });
+        attempts.push(Attempt {
+            backend: name.to_string(),
+            attempt,
+            ok,
+            latency_ms,
+            cost_usd: cost,
+            error,
+            failure: failure.map(Into::into),
+            repair: call.repair,
+            repaired: false,
+        });
+        outcome
     }
 
     /// Exponential backoff with "equal jitter": half the capped delay is
@@ -1203,6 +1312,8 @@ impl Router {
             failovers: self.failovers.load(Ordering::Relaxed),
             cache_entries: self.cache.len(),
             invalid_outputs: self.invalid_outputs.load(Ordering::Relaxed),
+            repairs: self.repairs.load(Ordering::Relaxed),
+            repairs_succeeded: self.repairs_succeeded.load(Ordering::Relaxed),
         }
     }
 

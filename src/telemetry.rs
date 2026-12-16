@@ -24,6 +24,7 @@ pub struct Telemetry {
     cache_hits: IntCounter,
     failovers: IntCounter,
     budget_events: IntCounterVec,
+    repairs: IntCounterVec,
     spend_today: Gauge,
 }
 
@@ -64,6 +65,14 @@ impl Telemetry {
             &["action"],
         )
         .unwrap();
+        let repairs = IntCounterVec::new(
+            Opts::new(
+                "repairs_total",
+                "Repair calls for invalid structured output",
+            ),
+            &["outcome"],
+        )
+        .unwrap();
         let spend_today = Gauge::new("spend_today_usd", "Spend so far today (UTC)").unwrap();
 
         for c in [
@@ -75,6 +84,7 @@ impl Telemetry {
             Box::new(cache_hits.clone()),
             Box::new(failovers.clone()),
             Box::new(budget_events.clone()),
+            Box::new(repairs.clone()),
             Box::new(spend_today.clone()),
         ] {
             registry.register(c).expect("unique metric");
@@ -90,6 +100,7 @@ impl Telemetry {
             cache_hits,
             failovers,
             budget_events,
+            repairs,
             spend_today,
         }
     }
@@ -132,6 +143,12 @@ impl Telemetry {
 
     pub fn budget_downgraded(&self) {
         self.budget_events.with_label_values(&["downgraded"]).inc();
+    }
+
+    pub fn repair(&self, fixed: bool) {
+        self.repairs
+            .with_label_values(&[if fixed { "fixed" } else { "failed" }])
+            .inc();
     }
 
     pub fn set_spend_today(&self, usd: f64) {

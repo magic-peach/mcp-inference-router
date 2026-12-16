@@ -14,7 +14,7 @@ The design doc, [docs/DESIGN.md](docs/DESIGN.md), covers the alternatives consid
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| `route_completion` | `prompt`, `task_type?`, `max_cost?` (USD), `max_latency_ms?`, `max_tokens?`, `tenant?`, `response_schema?` | response text, `parsed` JSON (with a schema), chosen backend/model/tier, cost, latency, tokens, failovers, every attempt made, and `cached`/`downgraded` flags |
+| `route_completion` | `prompt`, `task_type?`, `max_cost?` (USD), `max_latency_ms?`, `max_tokens?`, `tenant?`, `response_schema?` | response text, `parsed` JSON (with a schema), chosen backend/model/tier, total cost, latency, tokens, failovers, every attempt made (with its cost, and whether it was a repair), and `cached`/`downgraded` flags |
 | `route_batch` | `items[]` (`prompt`, `task_type?`, `tenant?`, `max_cost?`), `defaults?`, `concurrency?` | per-item results in input order, plus total cost, failovers, cache hits and requests per backend |
 | `explain_route` | same as `route_completion` | dry run: the order backends would be tried in, with scores, and the reason every other backend was left out. Calls nothing. |
 | `list_backends` | none | per backend: health, circuit state (and time until the next probe), current score and its inputs |
@@ -26,12 +26,13 @@ The design doc, [docs/DESIGN.md](docs/DESIGN.md), covers the alternatives consid
 | Feature | Why it matters for an agent product |
 |---|---|
 | **Structured outputs** (`response_schema`) | The router asks for JSON, extracts it (fences and chatter included), and validates it against the schema. A reply that breaks the schema fails over to the next backend and counts against that backend's error rate, *without* tripping its breaker (the backend is up; its output is wrong). Callers get `parsed`, which they can trust. Built for jobs like pulling stipend, post-conversion pay, work mode and location out of a posting into separate fields. |
+| **Repair before failover** (`[structured] repair_attempts`) | A reply that breaks the schema is sent back to the *same* backend once, with the validator's errors, before the router pays a pricier backend to redo the whole extraction. See [below](#repair-before-failover). |
 | **`explain_route`** | A dry run of the routing decision: the ranked backends with their scores, and a reason for every backend that was left out (policy tier, open breaker, `max_cost`, `max_latency_ms`, budget). Every no has a reason. |
 | **Per-tenant cost** (`tenant`, `budget.per_tenant_daily_usd`) | Attribute spend to a candidate, a job or a customer and cap it per day. `tenant_usage` answers "what does one user cost us per morning?". |
 | **`route_batch`** | Bounded-concurrency batches (1-32 in flight) for nightly or morning runs over many postings. Order is kept and one failure doesn't stop the batch. |
 | **Error-rate decay** (`scoring.error_half_life_secs`) | Fixes a blind spot in score-based routing: once errors push a backend down the ranking it gets no traffic, so its error rate never changes and it can stay shut out after it recovers. With a half-life, old failures fade, the backend drifts back up and gets traffic that measures it again. |
 | **Web console + live events** | `--console` (or `server.metrics_addr` while running under an MCP client) serves a local UI: backend cards with circuit state and scores, spend against budget, a request panel (explain, route, batch, steady traffic), cost per tenant, and a live feed of every routing decision over server-sent events. |
-| **Chaos controls** | Set any mock backend to `down`, `slow`, `garbage` or `reject` at runtime and watch retries, failover, the breaker opening, half-open probes and recovery. |
+| **Chaos controls** | Set any mock backend to `down`, `slow`, `garbage`, `garbage_once` or `reject` at runtime and watch retries, failover, the breaker opening, half-open probes and recovery. |
 
 ## Web console
 
@@ -48,9 +49,39 @@ cargo run --release -- --config configs/router.demo.toml --console
 2. **Route**: economy wins and the validated JSON comes back in `parsed`.
 3. **Start traffic**, then set `economy` to **down**: retries, then failover to the next backend. After three consecutive failures the breaker opens and the card turns red, with a countdown to the next probe.
 4. Set `economy` back to **normal**: the half-open probe succeeds, the breaker closes and traffic returns.
-5. Set `economy` to **garbage** and route again: the reply fails the schema, the attempt shows `invalid_output`, and the next backend answers. The breaker stays closed.
+5. Set `economy` to **garbage_once** and route again: the first reply has `stipend_inr_month` as the text `"75k"`, the attempt shows `invalid_output`, and a **repair** call to economy fixes it. No failover, and the attempts list both calls with their cost.
+6. Wait a few seconds (the 4 s error half-life lets economy's score recover from step 5; right after an invalid reply, `local` outscores it and economy isn't tried at all), then set `economy` to **garbage**: the reply isn't JSON, the repair isn't either, and only then does the next backend answer. The breaker stays closed throughout, because economy is up; its output is wrong.
 
 The console API is the same router the MCP tools use: `GET /api/backends`, `/api/metrics`, `/api/tenants`, `/api/events` (SSE), `POST /api/route`, `/api/explain`, `/api/batch`, `/api/chaos`. It has no auth, so keep it on loopback.
+
+## Repair before failover
+
+*Why it matters:* when a model gets one field wrong, re-asking the same cheap model to fix that field costs less than re-running the whole extraction on a pricier one.
+
+With a `response_schema`, a reply that doesn't parse or doesn't validate is not retried as-is and doesn't fail over at once. The router first sends the same backend a repair call: the original prompt, the reply it gave, and the validator's error list, with the instruction "fix only these fields". Only if the repair is invalid too (or the call fails) does it fall back to the next backend.
+
+```toml
+[structured]
+repair_attempts = 1   # 0 = fail over straight away; at most 3
+```
+
+In the response, the invalid attempt has `failure: "invalid_output"` and `repaired: true` when the repair that followed it worked, and the repair call itself has `repair: true`. From the demo config, with `economy` set to `garbage_once` (output trimmed):
+
+```json
+"backend": "economy", "failovers": 0, "cost_usd": 0.00012734,
+"attempts": [
+  { "backend": "economy", "attempt": 1, "ok": false, "latency_ms": 172.8, "cost_usd": 0.00005517,
+    "error": "invalid output: /stipend_inr_month: \"75k\" is not of types \"null\", \"integer\"",
+    "failure": "invalid_output", "repaired": true },
+  { "backend": "economy", "attempt": 2, "ok": true, "latency_ms": 131.8, "cost_usd": 0.00007217, "repair": true }
+]
+```
+
+With `economy` set to `garbage`, the repair fails too and the request moves on: `economy#1 invalid_output`, `economy#2 repair, invalid_output`, `local#1 ok`, `"failovers": 1`.
+
+- **Cost.** Both calls are billed, to the daily budget and to the tenant, and `cost_usd` on the response is now the sum over `attempts` (before, it counted only the reply that was returned, so invalid replies were missing from it). `tests/failover.rs` checks that repairing on a $0.17/$0.36 backend costs less than failing over to a $10/$30 one.
+- **Breaker.** Neither the invalid reply nor a failed repair counts towards the breaker; both count against the backend's error rate, as invalid output did before.
+- **Metrics.** `get_metrics` reports `repairs` (repair calls made) and `repairs_succeeded`; Prometheus has `mir_repairs_total{outcome="fixed"|"failed"}`.
 
 ## Architecture
 
@@ -275,6 +306,7 @@ From an agent, it's enough to ask something like *"use route_completion with tas
 | `mir_circuit_state` | gauge (0 closed, 1 half-open, 2 open) | `backend` |
 | `mir_cache_hits_total`, `mir_failovers_total` | counter | |
 | `mir_budget_events_total` | counter | `action` (rejected/downgraded) |
+| `mir_repairs_total` | counter | `outcome` (fixed/failed) |
 | `mir_spend_today_usd` | gauge | |
 
 If several router processes run at once, only the first binds the port. The others log a warning and carry on without it.
@@ -288,8 +320,8 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-- **Unit tests (42):** structured-output extraction, validation and schema synthesis, decayed error rate, and breaker transitions (threshold, cool-down, probe limit, reopen, snapshot round-trip), scoring (weighted sum, filters, weight sensitivity, tie order), percentiles and window bounds, cache TTL/eviction/key, budget rollover and overshoot, SQLite round-trip/pruning/reopen, config validation, Prometheus rendering, mock behaviour.
-- **`tests/failover.rs` (18):** mock backends with scripted outages prove failover, invalid structured output failing over without tripping the breaker, `explain_route` reasons, per-tenant attribution and caps, batch ordering, chaos events, retry vs. no-retry on transient vs. permanent errors, error-rate steering before the breaker trips, breaker open → half-open → closed, all-down errors, `max_cost` filtering, task_type policy, budget reject/downgrade, downgrade fallback under budget pressure, cache hits, and **breaker and metrics surviving a restart** against the same SQLite file.
+- **Unit tests (44):** structured-output extraction, validation, repair prompts and schema synthesis, decayed error rate, and breaker transitions (threshold, cool-down, probe limit, reopen, snapshot round-trip), scoring (weighted sum, filters, weight sensitivity, tie order), percentiles and window bounds, cache TTL/eviction/key, budget rollover and overshoot, SQLite round-trip/pruning/reopen, config validation, Prometheus rendering, mock behaviour.
+- **`tests/failover.rs` (21):** mock backends with scripted outages prove failover, invalid structured output being repaired on the same backend (and failing over when the repair fails) without tripping the breaker, a repair costing less than a failover, `explain_route` reasons, per-tenant attribution and caps, batch ordering, chaos events, retry vs. no-retry on transient vs. permanent errors, error-rate steering before the breaker trips, breaker open → half-open → closed, all-down errors, `max_cost` filtering, task_type policy, budget reject/downgrade, downgrade fallback under budget pressure, cache hits, and **breaker and metrics surviving a restart** against the same SQLite file.
 - **`tests/http_backends.rs` (6):** OpenAI/Groq, Anthropic and Ollama wire formats against `wiremock`, plus status-code classification and the empty-completion case.
 - **`tests/mcp_stdio.rs` (2):** spawns the real binary and speaks MCP JSON-RPC over stdio: tool list, failover through `route_completion`, and tool errors.
 - **`tests/live_router.rs` (1, ignored by default):** the full router over real HTTP against a local Ollama server. A backend with an unknown model fails with a real 404, which must be treated as permanent (not retried) before the router fails over to the OpenAI adapter pointed at Ollama's OpenAI-compatible `/v1`. The test then checks a cache hit and that the failure is still remembered after a restart from SQLite.
@@ -391,6 +423,7 @@ See `router.toml`; every key is commented there. Summary:
 | `[retry]` | `max_attempts` (per backend), `base_delay_ms`, `max_delay_ms` |
 | `[budget]` | `daily_usd` (0 = off), `on_exceeded` (`reject` / `downgrade`), `downgrade_tiers` |
 | `[cache]` | `enabled`, `ttl_secs`, `max_entries` |
+| `[structured]` | `repair_attempts` (default 1, max 3) |
 | `[policy]` | `<task_type> = [tiers...]`, plus `default` |
 | `[[backends]]` | `name`, `kind` (`openai` / `anthropic` / `groq` / `ollama` / `mock`), `model`, `tier`, `base_url?`, `api_key_env`, `input_usd_per_mtok`, `output_usd_per_mtok`, `timeout_ms`, `expected_latency_ms`, `enabled`, `mock?` |
 

@@ -201,6 +201,46 @@ needs an embedding model on the hot path and can return an answer to a
 different question. Agents often repeat identical calls within a session,
 which an exact-match cache serves safely.
 
+### 5.9 Structured output: repair before failover
+
+A `response_schema` turns "the backend answered" into "the backend answered
+with JSON that validates". A reply that fails validation is a failure for
+that backend: it counts against the error rate, but not towards the breaker,
+because the backend is reachable and only its output is wrong. Opening the
+breaker would take a working backend out of rotation for a formatting slip.
+
+What to do next has three options:
+
+| Option | Calls | Typical cost | When it wins |
+|---|---|---|---|
+| Fail over at once | invalid reply + full request on the next backend | the next backend is usually the pricier tier, at full prompt length | the model can't do the task at all |
+| Retry the same prompt | invalid reply + the same request again | cheap, but the same prompt tends to give the same mistake | rarely: sampling noise only |
+| **Repair** (chosen) | invalid reply + one call with the prompt, the bad reply and the validator's errors | same cheap backend; the input is longer (the reply is quoted back), the output is the same size | the model got the task mostly right and one field wrong, which is the common case for extraction |
+
+The repair prompt names the failing fields ("fix only these fields and keep
+every other field as it was"), so a model that got nine fields right is not
+invited to change them. The quoted reply is capped at 4,000 characters, so a
+runaway reply can't make the repair cost more than the original.
+
+`repair_attempts` defaults to 1 and is capped at 3. Every repair re-sends the
+whole prompt plus a quoted reply, so the input grows with each round. If a
+model fails a schema twice it is unlikely to pass on the third try, and at
+that point the next backend is the better bet. A repair that fails (invalid
+again, or a transport error) falls back straight away, without the transport
+retry loop: the backend has had its chance.
+
+Everything is billed. An invalid reply costs what the provider charges for
+it, so it is added to the daily budget and the tenant at once, and the
+response's `cost_usd` is the sum over every attempt. Before this change,
+`cost_usd` counted only the reply returned, so it under-reported every
+request that had an invalid reply on the way.
+
+The trade-off is latency: a repair adds one round trip to the same backend
+before a failover would have started. For a cheap, fast backend that is
+usually still quicker than the pricier backend's full call, but a caller with
+a tight `max_latency_ms` and an expensive budget might prefer to fail over.
+`repair_attempts = 0` gives that behaviour.
+
 ## 6. Failure modes
 
 | Failure | Detection | Behaviour |
@@ -216,6 +256,7 @@ which an exact-match cache serves safely.
 | Process restart | — | windows, totals, breakers and spend reloaded from SQLite; the cache starts empty |
 | Second process on the same machine | port already bound | `/metrics` disabled in that process (warning logged); routing unaffected |
 | SQLite write fails | writer task logs it | request still succeeds; only durability is lost |
+| Reply breaks `response_schema` | JSON extraction + schema validation | one repair call on the same backend with the errors; then failover. Error rate rises, breaker untouched |
 
 ## 7. Open issues
 
@@ -271,8 +312,8 @@ until the `Live providers` workflow runs with those keys.
 
 | Layer | What it covers | Runs |
 |---|---|---|
-| Unit (37) | breaker state machine, scoring, percentiles, cache, budget rollover, SQLite round-trip, config validation | every push |
-| `tests/failover.rs` (12) | scripted mock outages: failover, retry vs. no-retry, breaker cycle, budget, cache, restart persistence | every push |
+| Unit (44) | breaker state machine, scoring, percentiles, cache, budget rollover, SQLite round-trip, config validation, JSON extraction and validation, repair prompts, mock modes | every push |
+| `tests/failover.rs` (21) | scripted mock outages: failover, retry vs. no-retry, breaker cycle, budget, cache, restart persistence, invalid output, repair vs. failover cost, tenants, batches, chaos | every push |
 | `tests/http_backends.rs` (6) | each adapter's wire format, status-code classification and empty completions against `wiremock` | every push |
 | `tests/mcp_stdio.rs` (2) | the real binary over MCP JSON-RPC on stdio | every push |
 | `tests/live_router.rs` (1) | full router over real HTTP: a real 404 handled as permanent and failed over, the OpenAI adapter against a real server, cache hit, state reloaded from SQLite after a restart | CI, against Ollama installed on the runner |

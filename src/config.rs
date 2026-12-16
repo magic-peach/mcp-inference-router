@@ -22,6 +22,8 @@ pub struct RouterConfig {
     pub budget: BudgetConfig,
     #[serde(default)]
     pub cache: CacheConfig,
+    #[serde(default)]
+    pub structured: StructuredConfig,
     /// task_type -> allowed backend tiers. The `default` key applies when a
     /// request has no task_type or one that is not listed.
     #[serde(default)]
@@ -192,6 +194,29 @@ impl Default for CacheConfig {
     }
 }
 
+/// Structured-output handling (`response_schema`).
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StructuredConfig {
+    /// Repair calls on the same backend before an invalid reply fails over.
+    /// Each one sends the original prompt, the invalid reply and the
+    /// validator's errors. 0 fails over straight away.
+    #[serde(default = "default_repair_attempts")]
+    pub repair_attempts: u32,
+}
+
+fn default_repair_attempts() -> u32 {
+    1
+}
+
+impl Default for StructuredConfig {
+    fn default() -> Self {
+        Self {
+            repair_attempts: default_repair_attempts(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum BackendKind {
@@ -292,6 +317,9 @@ impl RouterConfig {
         if self.breaker.failure_threshold == 0 || self.breaker.success_threshold == 0 {
             bail!("breaker thresholds must be >= 1");
         }
+        if self.structured.repair_attempts > 3 {
+            bail!("structured.repair_attempts must be at most 3");
+        }
         Ok(())
     }
 
@@ -326,6 +354,7 @@ mod tests {
         let cfg = RouterConfig::from_toml(MIN).unwrap();
         assert_eq!(cfg.backends.len(), 1);
         assert_eq!(cfg.retry.max_attempts, 2);
+        assert_eq!(cfg.structured.repair_attempts, 1);
         assert_eq!(cfg.allowed_tiers(Some("code")).unwrap(), ["premium"]);
         assert_eq!(
             cfg.allowed_tiers(Some("poetry")).unwrap(),

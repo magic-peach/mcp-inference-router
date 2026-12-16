@@ -20,8 +20,12 @@ pub enum MockBehavior {
     Reject,
     /// Succeed, but ten times slower than configured.
     Slow,
-    /// Succeed with a malformed reply (breaks structured output).
+    /// Succeed with a malformed reply (breaks structured output), every
+    /// time, repairs included.
     Garbage,
+    /// With a schema: the first reply breaks one field (a number written
+    /// as text, e.g. "75k"); the repair call comes back valid.
+    GarbageOnce,
 }
 
 impl MockBehavior {
@@ -32,6 +36,7 @@ impl MockBehavior {
             "reject" => Self::Reject,
             "slow" => Self::Slow,
             "garbage" => Self::Garbage,
+            "garbage_once" => Self::GarbageOnce,
             _ => return None,
         })
     }
@@ -43,6 +48,7 @@ impl MockBehavior {
             Self::Reject => "reject",
             Self::Slow => "slow",
             Self::Garbage => "garbage",
+            Self::GarbageOnce => "garbage_once",
         }
     }
 }
@@ -175,7 +181,16 @@ impl Backend for MockBackend {
                     output_tokens: req.max_tokens.min(24),
                 });
             }
-            MockBehavior::Normal | MockBehavior::Slow => {}
+            MockBehavior::GarbageOnce if !req.repair => {
+                if let Some(schema) = &req.response_schema {
+                    return Ok(CompletionResponse {
+                        text: break_one_field(schema).to_string(),
+                        input_tokens: estimate_tokens(&req.prompt),
+                        output_tokens: req.max_tokens.min(64),
+                    });
+                }
+            }
+            MockBehavior::Normal | MockBehavior::Slow | MockBehavior::GarbageOnce => {}
         }
         if in_outage || rand::random::<f64>() < self.cfg.failure_rate {
             return Err(BackendError::Transient(format!(
@@ -197,6 +212,42 @@ impl Backend for MockBackend {
     }
 }
 
+/// A schema-shaped value with one field wrong the way models get it wrong:
+/// the first numeric property written as text ("75k"), or failing that,
+/// the first enum property set to a value outside the enum.
+fn break_one_field(schema: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    let mut v = crate::structured::synthesize(schema);
+    let props = schema.get("properties").and_then(Value::as_object);
+    let (Some(props), Some(obj)) = (props, v.as_object_mut()) else {
+        return Value::String("75k".into());
+    };
+    let is_numeric = |s: &Value| {
+        let t = s.get("type");
+        let has = |n: &str| match t {
+            Some(Value::String(x)) => x == n,
+            Some(Value::Array(a)) => a.iter().any(|x| x == n),
+            _ => false,
+        };
+        has("integer") || has("number")
+    };
+    // Prefer the schema's `required` order: serde_json sorts `properties`
+    // by key, which says nothing about which field matters.
+    let required = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|k| props.get_key_value(k));
+    if let Some((k, _)) = required.chain(props.iter()).find(|(_, s)| is_numeric(s)) {
+        obj.insert(k.clone(), Value::String("75k".into()));
+    } else if let Some((k, _)) = props.iter().find(|(_, s)| s.get("enum").is_some()) {
+        obj.insert(k.clone(), Value::String("unspecified".into()));
+    }
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,6 +258,7 @@ mod tests {
             max_tokens: 16,
             timeout: Duration::from_secs(1),
             response_schema: None,
+            repair: false,
         }
     }
 
@@ -225,6 +277,24 @@ mod tests {
         assert!(m.complete(&req()).await.is_ok());
         assert!(m.complete(&req()).await.unwrap_err().is_transient());
         assert!(m.complete(&req()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn garbage_once_breaks_a_field_then_answers_the_repair() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["stipend_inr_month"],
+            "properties": {"stipend_inr_month": {"type": "integer"}}
+        });
+        let m = MockBackend::new("a", "local", 0, (0.0, 0.0));
+        m.set_behavior(MockBehavior::GarbageOnce);
+        let mut r = req();
+        r.response_schema = Some(schema.clone());
+        let first = m.complete(&r).await.unwrap();
+        assert!(crate::structured::check_reply(&schema, &first.text).is_err());
+        r.repair = true;
+        let fixed = m.complete(&r).await.unwrap();
+        assert!(crate::structured::check_reply(&schema, &fixed.text).is_ok());
     }
 
     #[tokio::test]

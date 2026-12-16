@@ -33,6 +33,12 @@ on_exceeded = "downgrade"
 downgrade_tiers = ["local"]
 per_tenant_daily_usd = 0.05
 
+# A reply that breaks response_schema gets this many repair calls on the same
+# backend (original prompt + the invalid reply + the validator's errors)
+# before the router fails over. 0 fails over straight away.
+[structured]
+repair_attempts = 1
+
 [cache]
 enabled = true
 ttl_secs = 300

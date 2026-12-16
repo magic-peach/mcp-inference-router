@@ -23,6 +23,10 @@ pub struct CompletionRequest {
     /// it (the instruction is already in the prompt); the mock uses it to
     /// produce a matching JSON reply.
     pub response_schema: Option<serde_json::Value>,
+    /// True when this call asks the backend to fix its own invalid reply.
+    /// Real adapters ignore it (the repair is in the prompt); the mock's
+    /// `garbage_once` mode uses it to answer the repair correctly.
+    pub repair: bool,
 }
 
 #[derive(Debug, Clone)]

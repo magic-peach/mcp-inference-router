@@ -348,8 +348,11 @@ async fn invalid_structured_output_fails_over_without_tripping_the_breaker() {
     assert_eq!(out.backend, "steady");
     assert_eq!(out.failovers, 1);
     assert_eq!(out.attempts[0].failure.as_deref(), Some("invalid_output"));
-    // Bad output is not retried on the same backend.
-    assert_eq!(f.cheap.calls(), 1);
+    // Bad output is not retried as-is: one repair call, which also fails
+    // (`garbage` never produces JSON), then failover.
+    assert_eq!(f.cheap.calls(), 2);
+    assert!(out.attempts[1].repair);
+    assert!(!out.attempts[0].repaired);
     let parsed = out.parsed.expect("validated JSON");
     assert_eq!(parsed["employment_type"], "internship");
     // The backend is reachable, so its breaker stays closed...
@@ -362,7 +365,114 @@ async fn invalid_structured_output_fails_over_without_tripping_the_breaker() {
     assert_eq!(cheap.circuit_state, CircuitState::Closed);
     // ...but the bad reply counts against its error rate.
     assert!(cheap.score_inputs.error_rate > 0.0);
-    assert_eq!(f.router.get_metrics().invalid_outputs, 1);
+    let m = f.router.get_metrics();
+    assert_eq!(m.invalid_outputs, 2);
+    assert_eq!((m.repairs, m.repairs_succeeded), (1, 0));
+}
+
+#[tokio::test]
+async fn invalid_output_is_repaired_on_the_same_backend_before_failover() {
+    let f = fixture().await;
+    f.cheap.set_behavior(MockBehavior::GarbageOnce);
+    let out = f
+        .router
+        .route(RouteRequest {
+            response_schema: Some(job_schema()),
+            ..req("extract the job")
+        })
+        .await
+        .unwrap();
+    // The repair worked, so the pricier backend was never called.
+    assert_eq!(out.backend, "cheap");
+    assert_eq!(out.failovers, 0);
+    assert_eq!(f.steady.calls(), 0);
+    assert_eq!(out.attempts.len(), 2);
+    let (first, fix) = (&out.attempts[0], &out.attempts[1]);
+    assert_eq!(first.failure.as_deref(), Some("invalid_output"));
+    assert!(first.repaired && !first.repair);
+    assert!(fix.ok && fix.repair);
+    assert!(out.parsed.unwrap()["stipend_inr_month"].is_i64());
+    let m = f.router.get_metrics();
+    assert_eq!(
+        (m.invalid_outputs, m.repairs, m.repairs_succeeded),
+        (1, 1, 1)
+    );
+}
+
+#[tokio::test]
+async fn repair_attempts_zero_fails_over_straight_away() {
+    let cfg = format!("[structured]\nrepair_attempts = 0\n{CONFIG}");
+    let f = fixture_with(&cfg, Store::open(":memory:").await.unwrap()).await;
+    f.cheap.set_behavior(MockBehavior::GarbageOnce);
+    let out = f
+        .router
+        .route(RouteRequest {
+            response_schema: Some(job_schema()),
+            ..req("extract the job")
+        })
+        .await
+        .unwrap();
+    assert_eq!(out.backend, "steady");
+    assert_eq!(f.cheap.calls(), 1);
+    assert_eq!(f.router.get_metrics().repairs, 0);
+}
+
+/// `cheap` priced like the demo's economy backend, so costs are real numbers.
+async fn priced_fixture(config: &str) -> Fixture {
+    let cfg = RouterConfig::from_toml(config).unwrap();
+    let cheap = Arc::new(MockBackend::new("cheap", "economy", 1, (0.17, 0.36)));
+    let steady = Arc::new(MockBackend::new("steady", "premium", 1, (10.0, 30.0)));
+    let backends: Vec<Arc<dyn Backend>> = vec![cheap.clone(), steady.clone()];
+    let router = Router::with_backends(
+        cfg,
+        backends,
+        Store::open(":memory:").await.unwrap(),
+        Arc::new(Telemetry::new()),
+    )
+    .await
+    .unwrap();
+    Fixture {
+        router,
+        cheap,
+        steady,
+    }
+}
+
+#[tokio::test]
+async fn a_repair_costs_less_than_failing_over() {
+    // The same bad first reply, two policies: repair on `cheap`, or fail
+    // over to `steady`. Both bill the invalid reply; the difference is the
+    // second call.
+    let route = |f: Fixture| async move {
+        f.cheap.set_behavior(MockBehavior::GarbageOnce);
+        let out = f
+            .router
+            .route(RouteRequest {
+                response_schema: Some(job_schema()),
+                ..req("extract the job")
+            })
+            .await
+            .unwrap();
+        let billed: f64 = out.attempts.iter().map(|a| a.cost_usd).sum();
+        assert!((out.cost_usd - billed).abs() < 1e-12);
+        assert!((f.router.get_metrics().spend_today_usd - billed).abs() < 1e-12);
+        out
+    };
+    let repaired = route(priced_fixture(CONFIG).await).await;
+    let no_repair = format!("[structured]\nrepair_attempts = 0\n{CONFIG}");
+    let failed_over = route(priced_fixture(&no_repair).await).await;
+    assert_eq!(repaired.backend, "cheap");
+    assert_eq!(failed_over.backend, "steady");
+    assert!(
+        repaired.attempts[0].cost_usd > 0.0,
+        "the invalid reply is billed"
+    );
+    assert!(
+        repaired.cost_usd < failed_over.cost_usd,
+        "repair ${} vs failover ${}",
+        repaired.cost_usd,
+        failed_over.cost_usd
+    );
 }
 
 #[tokio::test]

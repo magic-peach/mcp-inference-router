@@ -31,6 +31,7 @@ fn req() -> CompletionRequest {
         max_tokens: 32,
         timeout: Duration::from_secs(5),
         response_schema: None,
+        repair: false,
     }
 }
 

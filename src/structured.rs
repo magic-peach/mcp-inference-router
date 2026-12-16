@@ -79,9 +79,36 @@ pub fn validate(schema: &Value, value: &Value) -> Result<(), Vec<String>> {
 
 /// Parses and validates a reply in one step.
 pub fn parse_reply(schema: &Value, text: &str) -> Result<Value, String> {
-    let value = extract_json(text).ok_or_else(|| "reply is not JSON".to_string())?;
-    validate(schema, &value).map_err(|errs| errs.join("; "))?;
+    check_reply(schema, text).map_err(|errs| errs.join("; "))
+}
+
+/// Like [`parse_reply`], but keeps the validator's errors separate, so a
+/// repair prompt can list them.
+pub fn check_reply(schema: &Value, text: &str) -> Result<Value, Vec<String>> {
+    let value = extract_json(text).ok_or_else(|| vec!["reply is not JSON".to_string()])?;
+    validate(schema, &value)?;
     Ok(value)
+}
+
+/// Longest invalid reply quoted back in a repair prompt.
+const REPAIR_QUOTE_CHARS: usize = 4_000;
+
+/// The prompt for a repair call: the original prompt (schema instruction
+/// included), the reply that failed, and exactly what was wrong with it.
+pub fn repair_prompt(prompt: &str, bad_reply: &str, errors: &[String]) -> String {
+    let quoted: String = bad_reply.chars().take(REPAIR_QUOTE_CHARS).collect();
+    let list = errors
+        .iter()
+        .map(|e| format!("- {e}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "{prompt}\n\nYour previous reply did not match the schema.\n\
+         Previous reply:\n{quoted}\n\n\
+         Validation errors:\n{list}\n\n\
+         Fix only these fields and keep every other field as it was. \
+         Respond with only the corrected JSON value."
+    )
 }
 
 /// Builds a minimal value that satisfies a simple schema. Used by the mock
@@ -190,6 +217,21 @@ mod tests {
     fn synthesized_values_satisfy_their_schema() {
         let v = synthesize(&job_schema());
         assert!(validate(&job_schema(), &v).is_ok(), "{v}");
+    }
+
+    #[test]
+    fn repair_prompt_quotes_the_reply_and_lists_each_error() {
+        let bad = r#"{"title": "SWE", "stipend_inr_month": "75k"}"#;
+        let errs = check_reply(&job_schema(), bad).unwrap_err();
+        let p = repair_prompt("Extract the job.", bad, &errs);
+        assert!(p.starts_with("Extract the job."));
+        assert!(p.contains(bad));
+        assert!(p.contains("/stipend_inr_month"), "{p}");
+        assert!(p.contains("Fix only these fields"));
+        assert_eq!(
+            check_reply(&job_schema(), "nope").unwrap_err(),
+            ["reply is not JSON"]
+        );
     }
 
     #[test]
