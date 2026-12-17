@@ -3,3 +3,7 @@
 *.db-shm
 *.db-wal
 .env
+
+# Project-local design skills (installed with npx skills / unslop-anything)
+.claude/skills/
+skills-lock.json
