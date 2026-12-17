@@ -79,6 +79,17 @@ cargo run --release -- --config configs/router.demo.toml --console
 5. Set `economy` to **garbage_once** and route again: the first reply has `stipend_inr_month` as the text `"75k"`, the attempt shows `invalid_output`, and a **repair** call to economy fixes it. No failover, and the attempts list both calls with their cost.
 6. Wait a few seconds (the 4 s error half-life lets economy's score recover from step 5; right after an invalid reply, `local` outscores it and economy isn't tried at all), then set `economy` to **garbage**: the reply isn't JSON, the repair isn't either, and only then does the next backend answer. The breaker stays closed throughout, because economy is up; its output is wrong.
 
+#### Which config for which part of the demo
+
+| Part of the demo | Config | Why |
+|---|---|---|
+| Ranking, Explain, breaker open and recovery, `garbage_once` repair, `garbage` failover, budgets | `configs/router.demo.toml` | Four mock backends, no keys, no network. Fast breaker and error decay so each cycle takes seconds. |
+| Extracting a real posting | `configs/router.demo-live.toml`, with `GROQ_API_KEY` exported | The same mocks and tuning, plus `groq-gpt-oss` (Groq `openai/gpt-oss-20b`) in the economy tier. Stores to `router-demo-live.db`. |
+
+The mock backends never read the prompt. For a `response_schema` they return the smallest schema-valid value: every free-text string is `"mock"`, integers sit at their minimum (0 for pay), and enums take their first listed value. A mock reply is only evidence that routing and validation work, not an extraction.
+
+In `router.demo-live.toml` the mock `economy` backend is free and fast, so it outranks Groq in the same tier. To send a posting to Groq, set mock `economy` to **down** first: once its breaker opens, Groq is the best-scoring backend for `extract`. Without `GROQ_API_KEY` the live config still starts. `groq-gpt-oss` shows as not configured and is skipped, as in `router.toml`.
+
 The console API is the same router the MCP tools use: `GET /api/backends`, `/api/metrics`, `/api/tenants`, `/api/events` (SSE), `/api/decisions/latest`, `/api/decisions/{id}`, `/api/job_schema`, `POST /api/route`, `/api/explain`, `/api/batch`, `/api/chaos`. It has no auth, so keep it on loopback.
 
 ## Resources, prompts and annotations
@@ -381,7 +392,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-- **Unit tests (47):** structured-output extraction, validation, repair prompts and schema synthesis, decayed error rate, and breaker transitions (threshold, cool-down, probe limit, reopen, snapshot round-trip), scoring (weighted sum, filters, weight sensitivity, tie order), percentiles and window bounds, cache TTL/eviction/key, budget rollover and overshoot, SQLite round-trip/pruning/reopen, config validation, Prometheus rendering, mock behaviour.
+- **Unit tests (48):** structured-output extraction, validation, repair prompts and schema synthesis, decayed error rate, and breaker transitions (threshold, cool-down, probe limit, reopen, snapshot round-trip), scoring (weighted sum, filters, weight sensitivity, tie order), percentiles and window bounds, cache TTL/eviction/key, budget rollover and overshoot, SQLite round-trip/pruning/reopen, config validation, Prometheus rendering, mock behaviour.
 - **`tests/failover.rs` (23):** request ids and stored decisions surviving a restart, a rejected request still recording why, mock backends with scripted outages prove failover, invalid structured output being repaired on the same backend (and failing over when the repair fails) without tripping the breaker, a repair costing less than a failover, `explain_route` reasons, per-tenant attribution and caps, batch ordering, chaos events, retry vs. no-retry on transient vs. permanent errors, error-rate steering before the breaker trips, breaker open → half-open → closed, all-down errors, `max_cost` filtering, task_type policy, budget reject/downgrade, downgrade fallback under budget pressure, cache hits, and **breaker and metrics surviving a restart** against the same SQLite file.
 - **`tests/http_backends.rs` (6):** OpenAI/Groq, Anthropic and Ollama wire formats against `wiremock`, plus status-code classification and the empty-completion case.
 - **`tests/mcp_stdio.rs` (6):** spawns the real binary and speaks MCP JSON-RPC over stdio: declared capabilities, tool list, failover through `route_completion`, tool errors, every tool's annotations and its output validated against its `outputSchema`, resources and templates (including not-found errors), `resources/subscribe` notifications when a breaker opens (and none after unsubscribing), and the `extract_job_fields` prompt.

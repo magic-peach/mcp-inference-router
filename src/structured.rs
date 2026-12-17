@@ -111,10 +111,19 @@ pub fn repair_prompt(prompt: &str, bad_reply: &str, errors: &[String]) -> String
     )
 }
 
+/// Every free-text string the mock backend returns for a schema.
+pub const MOCK_STRING: &str = "mock";
+
 /// Builds a minimal value that satisfies a simple schema. Used by the mock
 /// backend so structured routing can be demoed without API keys. Covers
 /// `type`, `properties`, `required`, `items`, `enum`, `const` and numeric
 /// minimums, which is enough for extraction-style schemas.
+///
+/// The value is meant to look fake, not plausible: every free-text string
+/// is `"mock"` (padded or cut to the schema's length limits) and numbers
+/// sit at their minimum. The mock never reads the prompt, so it must not
+/// produce anything that could pass for an extraction. Enums and consts
+/// have to be one of their listed values to validate; they take the first.
 pub fn synthesize(schema: &Value) -> Value {
     if let Some(c) = schema.get("const") {
         return c.clone();
@@ -156,13 +165,19 @@ pub fn synthesize(schema: &Value) -> Value {
         "number" => Value::from(schema.get("minimum").and_then(Value::as_f64).unwrap_or(1.0)),
         "boolean" => Value::Bool(true),
         "null" => Value::Null,
-        _ => Value::String(
-            schema
-                .get("minLength")
+        _ => {
+            let min = schema.get("minLength").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let max = schema
+                .get("maxLength")
                 .and_then(Value::as_u64)
-                .map(|n| "x".repeat(n as usize))
-                .unwrap_or_else(|| "example".into()),
-        ),
+                .map(|n| n as usize);
+            let mut s = MOCK_STRING.to_string();
+            while s.len() < min {
+                s.push_str(MOCK_STRING);
+            }
+            s.truncate(max.unwrap_or(s.len()).max(min).min(s.len()));
+            Value::String(s)
+        }
     }
 }
 
@@ -217,6 +232,19 @@ mod tests {
     fn synthesized_values_satisfy_their_schema() {
         let v = synthesize(&job_schema());
         assert!(validate(&job_schema(), &v).is_ok(), "{v}");
+    }
+
+    #[test]
+    fn synthesized_strings_are_obviously_mock() {
+        let v = synthesize(&crate::job_schema::job_schema());
+        assert_eq!(v["title"], "mock");
+        assert_eq!(v["locations"], json!(["mock"]));
+        assert_eq!(v["stipend_inr_month"], 0);
+        // Length limits still hold: padded with more "mock", or cut short.
+        let long = synthesize(&json!({"type": "string", "minLength": 6}));
+        assert_eq!(long, "mockmock");
+        let short = synthesize(&json!({"type": "string", "maxLength": 2}));
+        assert_eq!(short, "mo");
     }
 
     #[test]
