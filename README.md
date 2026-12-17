@@ -84,11 +84,24 @@ cargo run --release -- --config configs/router.demo.toml --console
 | Part of the demo | Config | Why |
 |---|---|---|
 | Ranking, Explain, breaker open and recovery, `garbage_once` repair, `garbage` failover, budgets | `configs/router.demo.toml` | Four mock backends, no keys, no network. Fast breaker and error decay so each cycle takes seconds. |
-| Extracting a real posting | `configs/router.demo-live.toml`, with `GROQ_API_KEY` exported | The same mocks and tuning, plus `groq-gpt-oss` (Groq `openai/gpt-oss-20b`) in the economy tier. Stores to `router-demo-live.db`. |
+| Extracting a real posting, failover from a mock to a real model, repair | `configs/router.demo-live.toml`, with `GROQ_API_KEY` exported | The same mocks, breaker and decay tuning, plus `groq-gpt-oss` (Groq `openai/gpt-oss-20b`) in the economy tier. Stores to `router-demo-live.db`. |
 
 The mock backends never read the prompt. For a `response_schema` they return the smallest schema-valid value: every free-text string is `"mock"`, integers sit at their minimum (0 for pay), and enums take their first listed value. A mock reply is only evidence that routing and validation work, not an extraction.
 
-In `router.demo-live.toml` the mock `economy` backend is free and fast, so it outranks Groq in the same tier. To send a posting to Groq, set mock `economy` to **down** first: once its breaker opens, Groq is the best-scoring backend for `extract`. Without `GROQ_API_KEY` the live config still starts. `groq-gpt-oss` shows as not configured and is skipped, as in `router.toml`.
+`router.demo-live.toml` differs from `router.demo.toml` in three ways, so that Groq is the backend that answers when the mock `economy` backend is down:
+
+- `extract` may use only the economy tier: mock `economy` and Groq. The mocks are free and never slow down, so with `local` and `standard` allowed they outscore Groq as soon as its real latency has been measured.
+- The prompt cache is off, so sending the same posting twice reaches a backend both times.
+- `default_max_tokens` is 2048. gpt-oss reasons before it answers, and at 512 some extractions came back empty (`finish_reason: length`).
+
+A run that worked, in recording order:
+
+1. **Start traffic**. Every request goes to mock `economy`; `groq-gpt-oss` shows as configured with no calls.
+2. Set `economy` to **down**. Its breaker opens within a few seconds. **Stop traffic** as soon as it does: Groq's free tier allowed 10 requests a minute for gpt-oss-20b on the test account, and while `economy` is down every request goes to Groq.
+3. Paste a posting and **Route**. `groq-gpt-oss` answers. The decision record lists `economy` as excluded (`circuit open`).
+4. Set `economy` to **normal** and **Start traffic**: the half-open probe succeeds and the breaker closes. **Stop traffic**, wait about five seconds, set `economy` to **garbage_once** and **Route** the same posting: one invalid reply, one repair on `economy`, no failover. The repaired reply is mock data.
+
+Without `GROQ_API_KEY` the live config still starts. `groq-gpt-oss` shows as not configured and is skipped, as in `router.toml`.
 
 The console API is the same router the MCP tools use: `GET /api/backends`, `/api/metrics`, `/api/tenants`, `/api/events` (SSE), `/api/decisions/latest`, `/api/decisions/{id}`, `/api/job_schema`, `POST /api/route`, `/api/explain`, `/api/batch`, `/api/chaos`. It has no auth, so keep it on loopback.
 
@@ -299,7 +312,7 @@ Add to `~/.cursor/mcp.json` (global) or `.cursor/mcp.json` (per project):
       "env": {
         "OPENAI_API_KEY": "sk-...",
         "ANTHROPIC_API_KEY": "sk-ant-...",
-        "GROQ_API_KEY": "gsk_..."
+        "GROQ_API_KEY": "<your Groq API key>"
       }
     }
   }

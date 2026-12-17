@@ -10,11 +10,29 @@
 #
 # Without GROQ_API_KEY the router still starts: groq-gpt-oss shows as
 # configured: false and is skipped, exactly as in router.toml.
+#
+# Three differences from router.demo.toml, so the real backend is the one
+# that answers, reliably, when the mock economy backend is down:
+# - extract may use only the economy tier (mock economy + Groq). With local
+#   and standard allowed, the free mocks outscore Groq once its real latency
+#   has been measured, and a real posting never reaches it.
+# - The prompt cache is off, so sending the same posting twice (economy down,
+#   then garbage_once) calls a backend both times instead of replaying.
+# - default_max_tokens is 2048 (see [server]).
+#
+# Groq's free tier allows few requests per minute (10 for gpt-oss-20b on the
+# account this was tested with). While economy is down every request goes to
+# Groq, so stop console traffic as soon as economy's breaker opens, or the
+# traffic uses up the limit and Groq answers 429.
 
 [server]
 db_path = "router-demo-live.db"
 metrics_addr = "127.0.0.1:9464"
 metrics_window = 50
+# gpt-oss is a reasoning model: hidden reasoning counts against max_tokens,
+# and at the default 512 some extractions came back empty (finish_reason:
+# length). One Elip extraction used 422 output tokens.
+default_max_tokens = 2048
 
 [scoring]
 w_cost = 1000.0
@@ -46,12 +64,12 @@ per_tenant_daily_usd = 0.05
 repair_attempts = 1
 
 [cache]
-enabled = true
+enabled = false    # see the header: repeat sends must reach a backend
 ttl_secs = 300
 max_entries = 1000
 
 [policy]
-extract = ["economy", "standard", "local"]
+extract = ["economy"]    # mock economy + groq-gpt-oss; see the header
 summarize = ["economy", "local"]
 code = ["premium", "standard"]
 default = ["standard", "economy", "local"]
